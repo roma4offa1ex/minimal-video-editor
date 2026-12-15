@@ -3568,7 +3568,9 @@ function App() {
                           <div
                             className="music-clip-shell"
                             key={segment.id}
-                            style={{ width: `${Math.max(80, duration * timelineScale)}px` }}
+                            style={{
+                              width: `${Math.max(TIMELINE_MIN_CLIP_WIDTH, duration * timelineScale)}px`,
+                            }}
                           >
                             <button
                               type="button"
