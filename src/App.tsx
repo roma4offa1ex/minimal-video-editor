@@ -22,7 +22,6 @@ import {
   musicPlaybackVolume,
   musicTrackDuration,
   removeMusicSegment,
-  snapToClipBoundary,
   splitClipAt,
   splitMusicSegmentAt,
   timelineDuration,
@@ -261,7 +260,6 @@ function App() {
   const [recoveryPending, setRecoveryPending] = useState(false);
   const [recoveryDraft, setRecoveryDraft] = useState<RecoveryDraft | null>(null);
   const [missingMediaPaths, setMissingMediaPaths] = useState<Set<string>>(new Set());
-  const [snapEnabled, setSnapEnabled] = useState(true);
   const [workspacePanelWidths, setWorkspacePanelWidths] = useState<WorkspacePanelWidths>(
     DEFAULT_WORKSPACE_WIDTHS,
   );
@@ -1400,15 +1398,9 @@ function App() {
     commitMusicTrack(trimMusicSegment(current, segmentId, edge, sourceTime));
   }
 
-  function snapTimelinePosition(position: number): number {
-    if (!snapEnabled || !Number.isFinite(position)) return position;
-    const tolerance = Math.max(0.06, 8 / timelineScale);
-    return snapToClipBoundary(clips, position, tolerance);
-  }
-
   function seekToTimeline(position: number) {
     if (projectBusy || busy) return;
-    const location = locateTimelinePosition(clips, snapTimelinePosition(position));
+    const location = locateTimelinePosition(clips, position);
     if (!location) return;
 
     const targetClip = clips[location.clipIndex];
@@ -2674,16 +2666,6 @@ function App() {
             <h2>Таймлайн</h2>
           </div>
           <div className="timeline-heading-actions">
-            <button
-              type="button"
-              className={`snap-toggle ${snapEnabled ? "is-enabled" : ""}`}
-              aria-pressed={snapEnabled}
-              title="Привязка курсора к границам клипов"
-              onClick={() => setSnapEnabled((enabled) => !enabled)}
-              disabled={projectBusy}
-            >
-              ⌖ {snapEnabled ? "Привязка" : "Свободный курсор"}
-            </button>
             <label className="timeline-zoom">
               <span>Масштаб</span>
               <button

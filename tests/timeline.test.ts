@@ -11,7 +11,6 @@ import {
   musicSegmentLength,
   musicTrackDuration,
   removeMusicSegment,
-  snapToClipBoundary,
   splitClipAt,
   splitMusicSegmentAt,
   timelineDuration,
@@ -94,12 +93,6 @@ describe("timeline helpers", () => {
     expect(locateTimelinePosition([clip], -1)?.sourceTime).toBe(2);
     expect(locateTimelinePosition([clip], 100)?.sourceTime).toBeCloseTo(8);
     expect(locateTimelinePosition([], 0)).toBeNull();
-  });
-
-  it("snaps a playhead to adjacent clip boundaries only within the tolerance", () => {
-    const secondClip = { ...clip, id: "clip-2" };
-    expect(snapToClipBoundary([clip, secondClip], 6.04, 0.1)).toBe(6);
-    expect(snapToClipBoundary([clip, secondClip], 6.2, 0.1)).toBe(6.2);
   });
 
   it("validates and applies music fade curves", () => {

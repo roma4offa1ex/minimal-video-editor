@@ -257,34 +257,6 @@ export function timelineDuration(clips: TimelineClip[]): number {
   return clips.reduce((total, clip) => total + clipLength(clip), 0);
 }
 
-export function snapToClipBoundary(
-  clips: TimelineClip[],
-  position: number,
-  tolerance: number,
-): number {
-  if (
-    clips.length === 0 ||
-    !Number.isFinite(position) ||
-    !Number.isFinite(tolerance) ||
-    tolerance <= 0
-  ) {
-    return position;
-  }
-  let boundary = 0;
-  let nearest = position;
-  let distance = tolerance;
-  for (const clip of clips) {
-    const offset = Math.abs(position - boundary);
-    if (offset <= distance) {
-      nearest = boundary;
-      distance = offset;
-    }
-    boundary += clipLength(clip);
-  }
-  const endOffset = Math.abs(position - boundary);
-  return endOffset <= distance ? boundary : nearest;
-}
-
 export interface TimelineLocation {
   clipIndex: number;
   sourceTime: number;

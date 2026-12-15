@@ -1414,26 +1414,6 @@ p {
   opacity: 0.4;
 }
 
-.snap-toggle {
-  min-height: 23px;
-  padding: 3px 7px;
-  border: 1px solid var(--border);
-  border-radius: 2px;
-  color: #a1a1aa;
-  background: transparent;
-  cursor: pointer;
-  font-size: 9px;
-}
-
-.snap-toggle.is-enabled {
-  color: #e4e4e7;
-  background: #27272a;
-}
-
-.snap-toggle:disabled {
-  opacity: 0.45;
-}
-
 .timeline-toolbar {
   display: flex;
   align-items: center;
@@ -1588,6 +1568,7 @@ p {
 
 .timeline-content {
   position: relative;
+  min-width: 100%;
   min-height: 145px;
 }
 
@@ -1618,7 +1599,7 @@ p {
   position: relative;
   display: block;
   height: 145px;
-  min-width: max-content;
+  min-width: 100%;
 }
 
 .video-track-row {
@@ -2512,7 +2493,6 @@ p {
 .timeline-length,
 .timeline-zoom,
 .timeline-zoom output,
-.snap-toggle,
 .timeline-guidance,
 .timeline-tool-button {
   font-size: 10px;
