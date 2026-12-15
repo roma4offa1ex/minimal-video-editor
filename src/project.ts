@@ -117,7 +117,10 @@ export function parseProjectDocument(serialized: string): ProjectState {
       name: rawClip.name as string,
       duration: rawClip.duration as number,
       sourceIn: (document.version === 3 ? rawClip.sourceIn : rawClip.inPoint) as number,
-      sourceOut: (document.version === 3 ? rawClip.sourceOut : rawClip.outPoint) as number,
+      sourceOut: Math.min(
+        (document.version === 3 ? rawClip.sourceOut : rawClip.outPoint) as number,
+        rawClip.duration as number,
+      ),
       speed: (rawClip.speed ?? 1) as number,
       width: rawClip.width as number,
       height: rawClip.height as number,
@@ -127,6 +130,9 @@ export function parseProjectDocument(serialized: string): ProjectState {
       volume: rawClip.volume as number,
       audioFadeIn: (rawClip.audioFadeIn ?? 0) as number,
       audioFadeOut: (rawClip.audioFadeOut ?? 0) as number,
+      ...(rawClip.transitionIn !== undefined
+        ? { transitionIn: rawClip.transitionIn as TimelineClip["transitionIn"] }
+        : {}),
     };
   });
   const timelineError = timelineClips.length > 0 ? validateTimeline(timelineClips) : null;

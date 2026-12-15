@@ -12,9 +12,11 @@ import {
   musicPlaybackVolume,
   musicSegmentLength,
   musicTrackDuration,
+  normalizeClipTransitions,
   removeMusicSegment,
   splitClipAt,
   splitMusicSegmentAt,
+  timelineClipStart,
   timelineDuration,
   trimMusicSegment,
   validateTimeline,
@@ -48,6 +50,46 @@ describe("timeline helpers", () => {
     expect(timelineDuration([clip, { ...clip, id: "clip-2" }])).toBe(12);
   });
 
+  it("overlaps adjacent clips by the selected transition duration", () => {
+    const transitioned = [clip, { ...clip, id: "clip-2", transitionIn: "dissolve" as const }];
+
+    expect(timelineClipStart(transitioned, 1)).toBe(5.5);
+    expect(timelineDuration(transitioned)).toBe(11.5);
+    expect(locateTimelinePosition(transitioned, 5.75)).toMatchObject({
+      clipIndex: 0,
+      sourceTime: 7.75,
+      transition: {
+        fromClipIndex: 0,
+        toClipIndex: 1,
+        duration: 0.5,
+        progress: 0.5,
+        fromSourceTime: 7.75,
+        toSourceTime: 2.25,
+        type: "dissolve",
+      },
+    });
+    expect(locateTimelinePosition(transitioned, 6)?.clipIndex).toBe(1);
+    expect(validateTimeline(transitioned)).toBeNull();
+  });
+
+  it("removes transitions when their incoming clip no longer has a valid neighbor", () => {
+    const transitioned = [
+      { ...clip, transitionIn: "dissolve" as const },
+      { ...clip, id: "clip-2", transitionIn: "fade-black" as const },
+      { ...clip, id: "clip-3" },
+    ];
+
+    expect(normalizeClipTransitions(transitioned)).toEqual([
+      { ...clip, transitionIn: "none" },
+      transitioned[1],
+      transitioned[2],
+    ]);
+    expect(normalizeClipTransitions([
+      transitioned[0],
+      { ...transitioned[1], sourceOut: 2.4 },
+    ])[1].transitionIn).toBe("none");
+  });
+
   it("maps timeline time through clip speed without changing source boundaries", () => {
     const fastClip = { ...clip, speed: 2 };
 
@@ -78,6 +120,7 @@ describe("timeline helpers", () => {
 
   it("rejects trim ranges outside the source", () => {
     expect(validateTimeline([{ ...clip, sourceOut: 13 }])).toContain("clip.mp4");
+    expect(validateTimeline([{ ...clip, sourceOut: 12.001 }])).toContain("clip.mp4");
   });
 
   it("clamps trim edits to the source duration and minimum segment length", () => {
@@ -116,7 +159,7 @@ describe("timeline helpers", () => {
 
     expect(split).toEqual([
       { ...clip, sourceOut: 5 },
-      { ...clip, id: "clip-2", sourceIn: 5 },
+      { ...clip, id: "clip-2", sourceIn: 5, transitionIn: "none" },
     ]);
   });
 
@@ -224,12 +267,13 @@ describe("timeline helpers", () => {
   });
 
   it("estimates file size from duration and selected export settings", () => {
-    const standard = estimateExportSizeBytes(30, "1080p", "30", "standard");
-    expect(standard).toBeGreaterThan(0);
-    expect(estimateExportSizeBytes(30, "1080p", "30", "high")).toBeGreaterThan(standard);
-    expect(estimateExportSizeBytes(30, "4k", "60", "standard")).toBeGreaterThan(standard);
-    expect(estimateExportSizeBytes(60, "1080p", "source", "standard", 30)).toBeCloseTo(
-      standard * 2,
+    const balanced = estimateExportSizeBytes(30, "1080p", "30", "balanced");
+    expect(balanced).toBeGreaterThan(0);
+    expect(estimateExportSizeBytes(30, "1080p", "30", "high")).toBeGreaterThan(balanced);
+    expect(estimateExportSizeBytes(30, "1080p", "30", "light")).toBeLessThan(balanced);
+    expect(estimateExportSizeBytes(30, "4k", "60", "balanced")).toBeGreaterThan(balanced);
+    expect(estimateExportSizeBytes(60, "1080p", "source", "balanced", 30)).toBeCloseTo(
+      balanced * 2,
     );
     expect(formatFileSize(1_048_576)).toBe("1 МБ");
   });
@@ -237,6 +281,9 @@ describe("timeline helpers", () => {
   it("round-trips an editable project and rejects unsupported project data", () => {
     const projectClip = { ...clip, volume: 0.6 };
     expect(parseProject(serializeProject([projectClip]))).toEqual([projectClip]);
+    expect(
+      parseProject(serializeProject([{ ...projectClip, sourceOut: 12.04 }]))[0].sourceOut,
+    ).toBe(12);
     const musicTrack: MusicTrack = {
       path: "C:\\media\\music.mp3",
       name: "music.mp3",
@@ -253,6 +300,13 @@ describe("timeline helpers", () => {
       clips: [projectClip],
       musicTrack,
     });
+    const transitionedProject = parseProjectDocument(
+      serializeProject([
+        projectClip,
+        { ...projectClip, id: "clip-2", transitionIn: "fade-black" },
+      ]),
+    );
+    expect(transitionedProject.clips[1].transitionIn).toBe("fade-black");
     expect(
       parseProjectDocument(
         JSON.stringify({

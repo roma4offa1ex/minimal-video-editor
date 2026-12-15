@@ -25,6 +25,8 @@ struct ExportClip {
     path: String,
     source_in: f64,
     source_out: f64,
+    #[serde(default)]
+    transition_in: ClipTransition,
     #[serde(default = "default_speed")]
     speed: f64,
     #[serde(default)]
@@ -35,6 +37,17 @@ struct ExportClip {
     audio_fade_in: f64,
     #[serde(default)]
     audio_fade_out: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+enum ClipTransition {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "dissolve")]
+    Dissolve,
+    #[serde(rename = "fade-black")]
+    FadeBlack,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,17 +167,20 @@ impl ExportFrameRate {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 enum ExportQuality {
-    #[serde(rename = "standard")]
-    Standard,
     #[serde(rename = "high")]
     High,
+    #[serde(rename = "balanced")]
+    Balanced,
+    #[serde(rename = "light")]
+    Light,
 }
 
 impl ExportQuality {
     fn crf(self) -> u8 {
         match self {
-            Self::Standard => 20,
             Self::High => 18,
+            Self::Balanced => 23,
+            Self::Light => 28,
         }
     }
 }
@@ -637,6 +653,38 @@ fn clip_duration(clip: &ExportClip) -> Result<f64, String> {
     Ok(duration)
 }
 
+fn timeline_duration(clips: &[ExportClip]) -> Result<f64, String> {
+    let mut total_duration = 0.0;
+    for (index, clip) in clips.iter().enumerate() {
+        let duration = clip_duration(clip)?;
+        if index == 0 && clip.transition_in != ClipTransition::None {
+            return Err("У первого клипа не может быть перехода с предыдущим клипом.".to_owned());
+        }
+        total_duration += duration;
+        if index > 0 && clip.transition_in != ClipTransition::None {
+            let previous_duration = clip_duration(&clips[index - 1])?;
+            if duration < 0.5 || previous_duration < 0.5 {
+                return Err("Для перехода оба фрагмента должны длиться не менее 0,5 с.".to_owned());
+            }
+            total_duration -= 0.5;
+        }
+    }
+    if !total_duration.is_finite() || total_duration <= 0.0 {
+        return Err("Длительность проекта должна быть больше нуля.".to_owned());
+    }
+    Ok(total_duration)
+}
+
+impl ClipTransition {
+    fn ffmpeg_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Dissolve => Some("dissolve"),
+            Self::FadeBlack => Some("fadeblack"),
+        }
+    }
+}
+
 fn atempo_filters(speed: f64) -> String {
     let mut remaining = speed;
     let mut filters = Vec::new();
@@ -692,12 +740,7 @@ fn build_filter_graph(
     options: ExportOptions,
     source_frame_rate: f64,
 ) -> Result<String, String> {
-    let total_duration = clips
-        .iter()
-        .map(clip_duration)
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .sum();
+    let total_duration = timeline_duration(clips)?;
     build_filter_graph_with_music(
         clips,
         has_audio,
@@ -719,6 +762,10 @@ fn build_filter_graph_with_music(
     if clips.is_empty() || clips.len() != has_audio.len() {
         return Err("Добавьте хотя бы один корректный видеоклип перед экспортом.".to_owned());
     }
+    let measured_duration = timeline_duration(clips)?;
+    if (measured_duration - total_duration).abs() > 0.001 {
+        return Err("Длительность проекта не совпадает с параметрами экспорта.".to_owned());
+    }
     let (width, height) = options.resolution.dimensions();
     let frame_rate = options.frame_rate.resolve(source_frame_rate);
     if !frame_rate.is_finite() || !(1.0..=240.0).contains(&frame_rate) {
@@ -726,8 +773,6 @@ fn build_filter_graph_with_music(
     }
 
     let mut filters = Vec::new();
-    let mut concat_inputs = Vec::new();
-
     for (index, clip) in clips.iter().enumerate() {
         let duration = clip_duration(clip)?;
         let source_duration = clip.source_out - clip.source_in;
@@ -745,7 +790,7 @@ fn build_filter_graph_with_music(
             format!("setpts=(PTS-STARTPTS)/{:.6}", clip.speed)
         };
         filters.push(format!(
-            "[{index}:v:0]trim=start={:.6}:duration={source_duration:.6},{setpts_filter},{crop_filter}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={frame_rate:.6},format=yuv420p[v{index}]",
+            "[{index}:v:0]trim=start={:.6}:duration={source_duration:.6},{setpts_filter},{crop_filter}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={frame_rate:.6},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{index}]",
             clip.source_in,
         ));
 
@@ -775,15 +820,49 @@ fn build_filter_graph_with_music(
         } else {
             filters.push(format!("aevalsrc=0|0:s=48000:d={duration:.6}[a{index}]"));
         }
-
-        concat_inputs.push(format!("[v{index}][a{index}]"));
     }
 
-    filters.push(format!(
-        "{}concat=n={}:v=1:a=1[outv][outa]",
-        concat_inputs.join(""),
-        clips.len()
-    ));
+    if clips.len() == 1 {
+        filters.push("[v0][a0]concat=n=1:v=1:a=1[outv][outa]".to_owned());
+    } else {
+        let durations = clips
+            .iter()
+            .map(clip_duration)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut current_duration = durations[0];
+        let mut current_video = "v0".to_owned();
+        let mut current_audio = "a0".to_owned();
+        for index in 1..clips.len() {
+            let video_label = format!("vjoin{index}");
+            let audio_label = format!("ajoin{index}");
+            if clips[index].transition_in == ClipTransition::None {
+                filters.push(format!(
+                    "[{current_video}][v{index}]concat=n=2:v=1:a=0[{video_label}]"
+                ));
+                filters.push(format!(
+                    "[{current_audio}][a{index}]concat=n=2:v=0:a=1[{audio_label}]"
+                ));
+                current_duration += durations[index];
+            } else {
+                let transition = clips[index]
+                    .transition_in
+                    .ffmpeg_name()
+                    .ok_or_else(|| "Укажите корректный тип перехода.".to_owned())?;
+                filters.push(format!(
+                    "[{current_video}][v{index}]xfade=transition={transition}:duration=0.500000:offset={:.6}[{video_label}]",
+                    current_duration - 0.5
+                ));
+                filters.push(format!(
+                    "[{current_audio}][a{index}]acrossfade=d=0.500000:c1=tri:c2=tri[{audio_label}]"
+                ));
+                current_duration += durations[index] - 0.5;
+            }
+            current_video = video_label;
+            current_audio = audio_label;
+        }
+        filters.push(format!("[{current_video}]null[outv]"));
+        filters.push(format!("[{current_audio}]anull[outa]"));
+    }
     if let Some(music) = music {
         let music_duration = music_play_duration(music, total_duration)?;
         let music_index = clips.len();
@@ -920,11 +999,10 @@ fn export_video_blocking(
         }
     }
 
-    let mut total_duration = 0.0;
     let mut audio_tracks = Vec::with_capacity(clips.len());
     let mut source_frame_rate = 30.0;
     for (index, clip) in clips.iter().enumerate() {
-        let duration = clip_duration(clip)?;
+        clip_duration(clip)?;
         let media = inspect_file(&app, &clip.path)?;
         if clip.source_out > media.duration + 0.05 {
             return Err(format!(
@@ -934,9 +1012,9 @@ fn export_video_blocking(
         if index == 0 {
             source_frame_rate = media.frame_rate;
         }
-        total_duration += duration;
         audio_tracks.push(media.has_audio);
     }
+    let total_duration = timeline_duration(&clips)?;
     if let Some(music) = music.as_ref() {
         let media = inspect_audio_file(&app, &music.path)?;
         if music
@@ -1033,7 +1111,10 @@ fn export_video_blocking(
             }
             let line =
                 line.map_err(|_| "Не удалось получить сведения о ходе экспорта.".to_owned())?;
-            if let Some(value) = line.strip_prefix("out_time_us=") {
+            if let Some(value) = line
+                .strip_prefix("out_time_us=")
+                .or_else(|| line.strip_prefix("out_time_ms="))
+            {
                 if let Ok(microseconds) = value.parse::<f64>() {
                     let current_time = microseconds / 1_000_000.0;
                     let percent = ((current_time / total_duration) * 100.0)
@@ -1117,6 +1198,32 @@ fn cancel_export(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn open_export_folder(path: String) -> Result<(), String> {
+    let file = PathBuf::from(path);
+    if !file.is_file() {
+        return Err("Не удалось найти созданный файл экспорта.".to_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    let result = Command::new("explorer.exe")
+        .arg(format!("/select,{}", file.display()))
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = Command::new("open").arg("-R").arg(&file).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = Command::new("xdg-open")
+        .arg(
+            file.parent()
+                .ok_or_else(|| "Не удалось определить папку экспорта.".to_owned())?,
+        )
+        .spawn();
+
+    result
+        .map(|_| ())
+        .map_err(|_| "Не удалось открыть папку с файлом экспорта.".to_owned())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1137,7 +1244,8 @@ pub fn run() {
             load_recovery,
             clear_recovery,
             export_video,
-            cancel_export
+            cancel_export,
+            open_export_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running Frame");
@@ -1159,7 +1267,7 @@ mod tests {
         ExportOptions {
             resolution: ExportResolution::P1080,
             frame_rate: ExportFrameRate::Fps30,
-            quality: ExportQuality::Standard,
+            quality: ExportQuality::Balanced,
         }
     }
 
@@ -1168,6 +1276,7 @@ mod tests {
             path: "video.mp4".to_owned(),
             source_in,
             source_out,
+            transition_in: ClipTransition::None,
             speed: 1.0,
             crop: None,
             volume: 1.0,
@@ -1189,6 +1298,40 @@ mod tests {
             build_filter_graph(&[clip], &[false], export_options(), 30.0).expect("valid graph");
         assert!(graph.contains("aevalsrc=0|0:s=48000:d=2.500000[a0]"));
         assert!(graph.contains("concat=n=1:v=1:a=1[outv][outa]"));
+    }
+
+    #[test]
+    fn filter_graph_crossfades_adjacent_clips_and_audio() {
+        let first = export_clip(0.0, 2.0);
+        let mut second = export_clip(0.0, 2.0);
+        second.transition_in = ClipTransition::Dissolve;
+        let graph = build_filter_graph(&[first, second], &[true, true], export_options(), 30.0)
+            .expect("valid transition graph");
+
+        assert!(graph.contains("xfade=transition=dissolve:duration=0.500000:offset=1.500000"));
+        assert!(graph.contains("acrossfade=d=0.500000:c1=tri:c2=tri"));
+        assert!(graph.contains("[vjoin1]null[outv]"));
+        assert!(graph.contains("[ajoin1]anull[outa]"));
+    }
+
+    #[test]
+    fn filter_graph_supports_fade_through_black_and_rejects_short_clips() {
+        let first = export_clip(0.0, 2.0);
+        let mut second = export_clip(0.0, 2.0);
+        second.transition_in = ClipTransition::FadeBlack;
+        let graph = build_filter_graph(&[first, second], &[false, false], export_options(), 30.0)
+            .expect("valid fade-through-black graph");
+        assert!(graph.contains("xfade=transition=fadeblack"));
+
+        let mut short_clip = export_clip(0.0, 0.4);
+        short_clip.transition_in = ClipTransition::FadeBlack;
+        assert!(build_filter_graph(
+            &[export_clip(0.0, 2.0), short_clip],
+            &[false, false],
+            export_options(),
+            30.0,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1285,7 +1428,7 @@ mod tests {
         let options = ExportOptions {
             resolution: ExportResolution::P720,
             frame_rate: ExportFrameRate::Source,
-            quality: ExportQuality::Standard,
+            quality: ExportQuality::Balanced,
         };
         let graph = build_filter_graph(&[clip], &[false], options, 23.976).expect("valid graph");
         assert!(graph.contains("scale=1280:720"));
@@ -1337,5 +1480,18 @@ mod tests {
         assert!(matches!(options.resolution, ExportResolution::K4));
         assert!(matches!(options.frame_rate, ExportFrameRate::Source));
         assert_eq!(options.quality.crf(), 18);
+
+        let transition: ExportClip = serde_json::from_str(
+            r#"{"path":"video.mp4","sourceIn":0,"sourceOut":2,"transitionIn":"fade-black"}"#,
+        )
+        .expect("valid transition");
+        assert_eq!(transition.transition_in, ClipTransition::FadeBlack);
+    }
+
+    #[test]
+    fn export_quality_presets_use_requested_crf_values() {
+        assert_eq!(ExportQuality::High.crf(), 18);
+        assert_eq!(ExportQuality::Balanced.crf(), 23);
+        assert_eq!(ExportQuality::Light.crf(), 28);
     }
 }

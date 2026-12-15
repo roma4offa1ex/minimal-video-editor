@@ -15,6 +15,7 @@ import {
   clipAudioVolume,
   clipLength,
   clampClipTrim,
+  CLIP_TRANSITION_DURATION,
   cropRectForAspect,
   estimateExportSizeBytes,
   formatFileSize,
@@ -24,14 +25,18 @@ import {
   musicSegmentLength,
   musicPlaybackVolume,
   musicTrackDuration,
+  normalizeClipTransitions,
   removeMusicSegment,
   splitClipAt,
   splitMusicSegmentAt,
+  timelineClipStart,
   timelineDuration,
+  transitionDuration,
   trimMusicSegment,
   validateMusicTrack,
   validateTimeline,
   type CropRect,
+  type ClipTransition,
   type MusicSegment,
   type MusicTrack,
   type MusicTrimEdge,
@@ -78,7 +83,7 @@ interface ExportProgress {
 interface ExportOptions {
   resolution: "720p" | "1080p" | "4k";
   frameRate: "source" | "30" | "60";
-  quality: "standard" | "high";
+  quality: "light" | "balanced" | "high";
 }
 
 interface ExportClip {
@@ -90,6 +95,7 @@ interface ExportClip {
   volume: number;
   audioFadeIn: number;
   audioFadeOut: number;
+  transitionIn: ClipTransition;
 }
 
 interface TimelineSegment {
@@ -109,21 +115,22 @@ interface TimelinePreviewSource {
 const TIMELINE_GAP = 4;
 const TIMELINE_MIN_CLIP_WIDTH = 80;
 const TIMELINE_TRACK_LABEL_WIDTH = 70;
+const TIMELINE_SNAP_TOLERANCE_PX = 8;
 
 function timelineContentWidthAtScale(
   clips: TimelineClip[],
   musicSegmentDurations: number[],
   scale: number,
 ): number {
-  const clipWidths = clips.map((clip) =>
-    Math.max(TIMELINE_MIN_CLIP_WIDTH, clipLength(clip) * scale),
-  );
-  const videoWidth = clips.length
-    ? TIMELINE_TRACK_LABEL_WIDTH +
-      clipWidths.reduce((total, width) => total + width, 0) +
-      Math.max(0, clips.length - 1) * TIMELINE_GAP +
-      44
-    : 44;
+  let videoRight = TIMELINE_TRACK_LABEL_WIDTH;
+  clips.forEach((clip, index) => {
+    videoRight += Math.max(TIMELINE_MIN_CLIP_WIDTH, clipLength(clip) * scale);
+    if (index < clips.length - 1) {
+      const overlap = transitionDuration(clips[index + 1].transitionIn) * scale;
+      videoRight += overlap > 0 ? -overlap : TIMELINE_GAP;
+    }
+  });
+  const videoWidth = videoRight + 44;
   const musicWidth = musicSegmentDurations.length
     ? TIMELINE_TRACK_LABEL_WIDTH +
       musicSegmentDurations.reduce(
@@ -152,6 +159,52 @@ function projectFilename(name: string): string {
   return `${safeName}.frame`;
 }
 
+function FrameMark({ className }: { className: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 1024 1024"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="64" y="64" width="896" height="896" rx="208" fill="#20271d" />
+      <rect
+        x="220"
+        y="188"
+        width="584"
+        height="445"
+        rx="76"
+        fill="none"
+        stroke="var(--accent)"
+        strokeWidth="52"
+      />
+      <path d="M451 318v185l157-92.5z" fill="#eef2e7" />
+      <path
+        d="M220 742h584"
+        fill="none"
+        stroke="#65715b"
+        strokeWidth="52"
+        strokeLinecap="round"
+      />
+      <path
+        d="M220 742h246"
+        fill="none"
+        stroke="var(--accent)"
+        strokeWidth="52"
+        strokeLinecap="round"
+      />
+      <path
+        d="M520 674v136"
+        fill="none"
+        stroke="#eef2e7"
+        strokeWidth="28"
+        strokeLinecap="round"
+      />
+      <circle cx="520" cy="674" r="24" fill="#eef2e7" />
+    </svg>
+  );
+}
+
 interface PendingSeek {
   clipId: string;
   sourceTime: number;
@@ -172,6 +225,17 @@ interface MusicTrimDrag {
   startX: number;
   initialSegment: MusicSegment;
   secondsPerPixel: number;
+}
+
+type ExportDialogPhase = "settings" | "rendering" | "complete" | "cancelled" | "failed";
+
+interface SnapGuide {
+  x: number;
+  time: number;
+}
+
+interface TimelineSnapPoint extends SnapGuide {
+  owner: string;
 }
 
 type CropHandle = "move" | "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
@@ -321,12 +385,16 @@ function App() {
     DEFAULT_WORKSPACE_WIDTHS,
   );
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportDialogPhase, setExportDialogPhase] = useState<ExportDialogPhase>("settings");
+  const [exportOutputPath, setExportOutputPath] = useState<string | null>(null);
+  const [exportError, setExportError] = useState("");
   const [exportOptions, setExportOptions] = useState<ExportOptions>({
     resolution: "1080p",
     frameRate: "source",
-    quality: "standard",
+    quality: "balanced",
   });
   const [progress, setProgress] = useState<ExportProgress | null>(null);
+  const [snapGuide, setSnapGuide] = useState<SnapGuide | null>(null);
   const [notice, setNoticeText] = useState("");
   const [noticeIsError, setNoticeIsError] = useState(false);
   const [fileDragActive, setFileDragActive] = useState(false);
@@ -372,6 +440,7 @@ function App() {
   });
   const editTransactionRef = useRef<EditTransaction | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const transitionVideoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const workspaceRef = useRef<HTMLElement>(null);
   const previewStageRef = useRef<HTMLDivElement>(null);
@@ -387,11 +456,32 @@ function App() {
   const timelineWaveformAttemptedRef = useRef(new Set<string>());
   const cropDragRef = useRef<CropDrag | null>(null);
   const timelineScrubbingRef = useRef(false);
+  const cancelExportRequestedRef = useRef(false);
   const desktop = isTauri();
   const activeClip = clips[previewIndex];
+  const activeClipHasTransition =
+    (activeClip?.transitionIn !== undefined && activeClip.transitionIn !== "none") ||
+    (clips[previewIndex + 1]?.transitionIn !== undefined &&
+      clips[previewIndex + 1]?.transitionIn !== "none");
   const minimumTrimDuration = activeClip
-    ? Math.min(0.1, activeClip.duration)
+    ? Math.min(
+        activeClip.duration,
+        (activeClipHasTransition ? CLIP_TRANSITION_DURATION : 0.1) * activeClip.speed,
+      )
     : 0.1;
+  const transitionBoundaryIndex =
+    previewIndex > 0 ? previewIndex : previewIndex + 1;
+  const hasTransitionNeighbor =
+    Boolean(activeClip) && transitionBoundaryIndex < clips.length;
+  const transitionBoundaryValid =
+    hasTransitionNeighbor &&
+    transitionBoundaryIndex > 0 &&
+    clipLength(clips[transitionBoundaryIndex - 1]) >= CLIP_TRANSITION_DURATION &&
+    clipLength(clips[transitionBoundaryIndex]) >= CLIP_TRANSITION_DURATION;
+  const selectedTransition =
+    hasTransitionNeighbor
+      ? clips[transitionBoundaryIndex].transitionIn ?? "none"
+      : "none";
   const totalDuration = useMemo(() => timelineDuration(clips), [clips]);
   const timelineError = useMemo(() => validateTimeline(clips), [clips]);
   const musicError = useMemo(() => validateMusicTrack(musicTrack), [musicTrack]);
@@ -411,12 +501,19 @@ function App() {
   const mediaPathsKey = JSON.stringify(mediaPaths);
   const timelineSegments = useMemo<TimelineSegment[]>(() => {
     let left = TIMELINE_TRACK_LABEL_WIDTH;
-    let startTime = 0;
     return clips.map((clip, index) => {
       const width = Math.max(TIMELINE_MIN_CLIP_WIDTH, clipLength(clip) * timelineScale);
-      const segment = { index, left, width, startTime };
-      left += width + TIMELINE_GAP;
-      startTime += clipLength(clip);
+      const segment = {
+        index,
+        left,
+        width,
+        startTime: timelineClipStart(clips, index),
+      };
+      left += width;
+      if (index < clips.length - 1) {
+        const overlap = transitionDuration(clips[index + 1].transitionIn) * timelineScale;
+        left += overlap > 0 ? -overlap : TIMELINE_GAP;
+      }
       return segment;
     });
   }, [clips, timelineScale]);
@@ -466,8 +563,32 @@ function App() {
     displayedMusicSegments.map(({ duration }) => duration),
     timelineScale,
   );
+  const playheadLocation = locateTimelinePosition(clips, playhead);
+  const activeTransition = playheadLocation?.transition ?? null;
   const activeSegment = timelineSegments[previewIndex];
   const activeLength = activeClip ? clipLength(activeClip) : 0;
+  const transitionIncomingClip = activeTransition
+    ? clips[activeTransition.toClipIndex]
+    : undefined;
+  const transitionProgress = activeTransition?.progress ?? 0;
+  const outgoingTransitionOpacity =
+    activeTransition?.type === "fade-black"
+      ? transitionProgress < 0.5
+        ? 1 - transitionProgress * 2
+        : 0
+      : 1;
+  const incomingTransitionOpacity =
+    activeTransition?.type === "fade-black"
+      ? transitionProgress < 0.5
+        ? 0
+        : (transitionProgress - 0.5) * 2
+      : transitionProgress;
+  const transitionBlackOpacity =
+    activeTransition?.type === "fade-black"
+      ? transitionProgress < 0.5
+        ? transitionProgress * 2
+        : (1 - transitionProgress) * 2
+      : 0;
   const playheadFraction =
     activeLength > 0 && activeSegment
       ? Math.min(
@@ -478,6 +599,26 @@ function App() {
   const playheadLeft = activeSegment
     ? activeSegment.left + activeSegment.width * playheadFraction
     : 0;
+  const timelineSnapPoints: TimelineSnapPoint[] = timelineSegments.flatMap((segment) => {
+    const clip = clips[segment.index];
+    return [
+      { time: segment.startTime, x: segment.left, owner: clip.id },
+      {
+        time: segment.startTime + clipLength(clip),
+        x: segment.left + segment.width,
+        owner: clip.id,
+      },
+    ];
+  });
+  let audioSnapLeft = TIMELINE_TRACK_LABEL_WIDTH;
+  displayedMusicSegments.forEach(({ segment, duration, start }) => {
+    const width = Math.max(TIMELINE_MIN_CLIP_WIDTH, duration * timelineScale);
+    timelineSnapPoints.push(
+      { time: start, x: audioSnapLeft, owner: `music:${segment.id}` },
+      { time: start + duration, x: audioSnapLeft + width, owner: `music:${segment.id}` },
+    );
+    audioSnapLeft += width + TIMELINE_GAP;
+  });
   const progressPercent =
     totalDuration > 0 ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100)) : 0;
   const cropMode = cropModeClipId === activeClip?.id && activeClip !== undefined;
@@ -855,6 +996,10 @@ function App() {
         ) {
           event.preventDefault();
           togglePlayback();
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          const step = event.shiftKey ? 1 : 1 / 30;
+          seekToTimeline(playhead + (event.key === "ArrowRight" ? step : -step));
         } else if (matchesLetter("S", "ы") && !event.shiftKey && (activeClip || musicSelected)) {
           event.preventDefault();
           splitAtPlayhead();
@@ -896,6 +1041,7 @@ function App() {
     projectPath,
     projectBusy,
     busy,
+    seekToTimeline,
     projectDirty,
     exportDialogOpen,
     cropMode,
@@ -953,9 +1099,7 @@ function App() {
   ]);
 
   useEffect(() => {
-    const elapsedBeforeClip = clips
-      .slice(0, previewIndex)
-      .reduce((total, clip) => total + clipLength(clip), 0);
+    const elapsedBeforeClip = timelineClipStart(clips, previewIndex);
     const pendingPlayhead = pendingPlayheadRef.current;
     setPlayhead(pendingPlayhead ?? elapsedBeforeClip);
     pendingPlayheadRef.current = null;
@@ -1027,6 +1171,43 @@ function App() {
       video.pause();
     }
   }, [activeClip?.id, playing]);
+
+  useEffect(() => {
+    const video = transitionVideoRef.current;
+    if (!video || !activeTransition || !transitionIncomingClip) {
+      video?.pause();
+      return;
+    }
+
+    video.playbackRate = transitionIncomingClip.speed;
+    if (Math.abs(video.currentTime - activeTransition.toSourceTime) > 0.12) {
+      video.currentTime = activeTransition.toSourceTime;
+    }
+    video.volume =
+      clipAudioVolume(
+        transitionIncomingClip,
+        Math.max(
+          0,
+          (activeTransition.toSourceTime - transitionIncomingClip.sourceIn) /
+            transitionIncomingClip.speed,
+        ),
+      ) * incomingTransitionOpacity;
+    if (playing) {
+      void video.play().catch(() => {
+        setPlaying(false);
+        setErrorNotice("Не удалось воспроизвести переход. Проверьте кодек исходного видео.");
+      });
+    } else {
+      video.pause();
+    }
+  }, [
+    activeTransition?.toClipIndex,
+    activeTransition?.toSourceTime,
+    incomingTransitionOpacity,
+    transitionIncomingClip?.id,
+    transitionIncomingClip?.speed,
+    playing,
+  ]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -1220,6 +1401,7 @@ function App() {
                 path: selected,
                 name,
                 duration: info.duration,
+                sourceOut: Math.min(item.sourceOut, info.duration),
                 width: info.width,
                 height: info.height,
                 frameRate: info.frameRate,
@@ -1499,7 +1681,22 @@ function App() {
     const clipIndex = currentClips.findIndex((clip) => clip.id === id);
     if (clipIndex < 0) return;
     const currentClip = currentClips[clipIndex];
-    const updatedClip = { ...currentClip, ...change };
+    const updatedClip = {
+      ...currentClip,
+      ...change,
+      sourceOut: Math.min(change.sourceOut ?? currentClip.sourceOut, currentClip.duration),
+    };
+    const hasTransition =
+      (currentClip.transitionIn !== undefined && currentClip.transitionIn !== "none") ||
+      (currentClips[clipIndex + 1]?.transitionIn !== undefined &&
+        currentClips[clipIndex + 1]?.transitionIn !== "none");
+    if (change.speed !== undefined && hasTransition) {
+      const maximumSpeed = Math.min(
+        2,
+        (currentClip.sourceOut - currentClip.sourceIn) / CLIP_TRANSITION_DURATION,
+      );
+      updatedClip.speed = Math.min(updatedClip.speed, maximumSpeed);
+    }
     const updatedLength = clipLength(updatedClip);
     updatedClip.audioFadeIn = Math.min(updatedClip.audioFadeIn, updatedLength);
     updatedClip.audioFadeOut = Math.min(updatedClip.audioFadeOut, updatedLength);
@@ -1516,7 +1713,7 @@ function App() {
       );
       pendingSeekRef.current = { clipId: id, sourceTime };
       const targetPlayhead =
-        currentClips.slice(0, clipIndex).reduce((total, item) => total + clipLength(item), 0) +
+        timelineClipStart(currentClips, clipIndex) +
         (sourceTime - updatedClip.sourceIn) / updatedClip.speed;
       pendingPlayheadRef.current = targetPlayhead;
       setPlayhead(targetPlayhead);
@@ -1586,9 +1783,43 @@ function App() {
   ) {
     const clip = clipsRef.current.find((item) => item.id === id);
     if (!clip) return;
-    const trim = clampClipTrim(clip, edge, value);
+    const clipIndex = clipsRef.current.findIndex((item) => item.id === id);
+    const hasTransition =
+      (clip.transitionIn !== undefined && clip.transitionIn !== "none") ||
+      (clipsRef.current[clipIndex + 1]?.transitionIn !== undefined &&
+        clipsRef.current[clipIndex + 1]?.transitionIn !== "none");
+    const minimumSourceDuration = Math.min(
+      clip.duration,
+      (hasTransition ? CLIP_TRANSITION_DURATION : 0.1) * clip.speed,
+    );
+    const trim = clampClipTrim(clip, edge, value, minimumSourceDuration);
     if (trim.sourceIn === clip.sourceIn && trim.sourceOut === clip.sourceOut) return;
     updateClip(id, trim);
+  }
+
+  function updateClipTransition(boundaryIndex: number, transition: ClipTransition) {
+    const currentClips = clipsRef.current;
+    if (boundaryIndex <= 0 || boundaryIndex >= currentClips.length) return;
+    if ((currentClips[boundaryIndex].transitionIn ?? "none") === transition) return;
+    const nextClips = currentClips.map((clip, index) =>
+      index === boundaryIndex ? { ...clip, transitionIn: transition } : clip,
+    );
+    const video = videoRef.current;
+    video?.pause();
+    setPlaying(false);
+    if (activeClip) {
+      const sourceTime =
+        video && Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : activeClip.sourceIn;
+      const targetPlayhead =
+        timelineClipStart(nextClips, previewIndex) +
+        Math.max(0, sourceTime - activeClip.sourceIn) / activeClip.speed;
+      pendingPlayheadRef.current = targetPlayhead;
+      setPlayhead(targetPlayhead);
+    }
+    setSnapGuide(null);
+    commitClips(nextClips);
   }
 
   function updateMusicTrack(change: Partial<Pick<MusicTrack, "volume" | "fadeIn" | "fadeOut">>) {
@@ -1717,19 +1948,67 @@ function App() {
     };
   }, [desktop, projectBusy, busy, recoveryPending, setErrorNotice, setNotice]);
 
-  function seekFromTimelinePointer(clientX: number, clientY: number) {
-    const element = document.elementFromPoint(clientX, clientY);
-    const segmentElement = element?.closest<HTMLElement>("[data-clip-index]");
-    if (!segmentElement) return;
+  function timelineContentX(clientX: number): number {
+    const scroll = timelineScrollRef.current;
+    return scroll
+      ? clientX - scroll.getBoundingClientRect().left + scroll.scrollLeft
+      : clientX;
+  }
 
-    const clipIndex = Number(segmentElement.dataset.clipIndex);
-    const clip = clips[clipIndex];
-    const segment = timelineSegments[clipIndex];
-    if (!clip || !segment) return;
+  function nearestTimelineSnapPoint(
+    pointerX: number,
+    excludedOwner?: string,
+    includePlayhead = false,
+  ): TimelineSnapPoint | null {
+    const candidates = excludedOwner
+      ? timelineSnapPoints.filter((point) => point.owner !== excludedOwner)
+      : timelineSnapPoints;
+    const points = includePlayhead
+      ? [...candidates, { time: playhead, x: playheadLeft, owner: "playhead" }]
+      : candidates;
+    let nearest: TimelineSnapPoint | null = null;
+    let nearestDistance = TIMELINE_SNAP_TOLERANCE_PX + 1;
+    for (const point of points) {
+      const distance = Math.abs(point.x - pointerX);
+      if (distance <= TIMELINE_SNAP_TOLERANCE_PX && distance < nearestDistance) {
+        nearest = point;
+        nearestDistance = distance;
+      }
+    }
+    return nearest;
+  }
 
-    const bounds = segmentElement.getBoundingClientRect();
-    const fraction = Math.min(1, Math.max(0, (clientX - bounds.left) / bounds.width));
-    seekToTimeline(segment.startTime + fraction * clipLength(clip));
+  function timelinePositionAtX(contentX: number): number | null {
+    if (timelineSegments.length === 0) return null;
+    let nearestSegment = timelineSegments[0];
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    for (const segment of timelineSegments) {
+      const distance =
+        contentX < segment.left
+          ? segment.left - contentX
+          : contentX > segment.left + segment.width
+            ? contentX - segment.left - segment.width
+            : 0;
+      if (distance < nearestDistance) {
+        nearestSegment = segment;
+        nearestDistance = distance;
+      }
+    }
+    const clip = clips[nearestSegment.index];
+    const fraction = Math.min(
+      1,
+      Math.max(0, (contentX - nearestSegment.left) / nearestSegment.width),
+    );
+    return nearestSegment.startTime + fraction * clipLength(clip);
+  }
+
+  function seekFromTimelinePointer(clientX: number) {
+    const contentX = timelineContentX(clientX);
+    const position = timelinePositionAtX(contentX);
+    if (position === null) return;
+    const snap = nearestTimelineSnapPoint(contentX);
+    setSnapGuide(snap ? { x: snap.x, time: snap.time } : null);
+    seekToTimeline(snap?.time ?? position);
   }
 
   function beginTimelineScrub(event: ReactPointerEvent<HTMLDivElement>) {
@@ -1737,17 +2016,18 @@ function App() {
     event.preventDefault();
     timelineScrubbingRef.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
-    seekFromTimelinePointer(event.clientX, event.clientY);
+    seekFromTimelinePointer(event.clientX);
   }
 
   function continueTimelineScrub(event: ReactPointerEvent<HTMLDivElement>) {
     if (timelineScrubbingRef.current) {
-      seekFromTimelinePointer(event.clientX, event.clientY);
+      seekFromTimelinePointer(event.clientX);
     }
   }
 
   function endTimelineScrub() {
     timelineScrubbingRef.current = false;
+    setSnapGuide(null);
   }
 
   function beginTrimDrag(
@@ -1758,6 +2038,7 @@ function App() {
     if (busy || projectBusy) return;
     event.preventDefault();
     event.stopPropagation();
+    setSnapGuide(null);
     const card = event.currentTarget.parentElement;
     const width = card?.getBoundingClientRect().width ?? 0;
     if (width <= 0) return;
@@ -1782,19 +2063,40 @@ function App() {
     const clip = clips.find((item) => item.id === drag.clipId);
     if (!clip) return;
 
-    const delta = (event.clientX - drag.startX) * drag.secondsPerPixel * clip.speed;
+    const clipIndex = clips.findIndex((item) => item.id === drag.clipId);
+    if (clipIndex < 0) return;
+    const hasTransition =
+      (clip.transitionIn !== undefined && clip.transitionIn !== "none") ||
+      clips[clipIndex + 1]?.transitionIn !== undefined &&
+        clips[clipIndex + 1]?.transitionIn !== "none";
+    const minimumSourceLength =
+      (hasTransition ? CLIP_TRANSITION_DURATION : 0.1) * clip.speed;
+    const clipStart = timelineClipStart(clips, clipIndex);
+    const initialTimelineLength =
+      (drag.initialSourceOut - drag.initialSourceIn) / clip.speed;
+    const pointerX = timelineContentX(event.clientX);
+    const snap = nearestTimelineSnapPoint(pointerX, clip.id, true);
+    setSnapGuide(snap ? { x: snap.x, time: snap.time } : null);
+    const deltaTimeline = (event.clientX - drag.startX) * drag.secondsPerPixel;
     if (drag.edge === "start") {
+      const sourceIn = snap
+        ? drag.initialSourceIn + (snap.time - clipStart) * clip.speed
+        : drag.initialSourceIn + deltaTimeline * clip.speed;
       updateClip(drag.clipId, {
         sourceIn: Math.min(
-          drag.initialSourceOut - 0.1 * clip.speed,
-          Math.max(0, drag.initialSourceIn + delta),
+          drag.initialSourceOut - minimumSourceLength,
+          Math.max(0, sourceIn),
         ),
       });
     } else {
+      const sourceOut = snap
+        ? drag.initialSourceOut +
+          (snap.time - clipStart - initialTimelineLength) * clip.speed
+        : drag.initialSourceOut + deltaTimeline * clip.speed;
       updateClip(drag.clipId, {
         sourceOut: Math.max(
-          drag.initialSourceIn + 0.1 * clip.speed,
-          Math.min(clip.duration, drag.initialSourceOut + delta),
+          drag.initialSourceIn + minimumSourceLength,
+          Math.min(clip.duration, sourceOut),
         ),
       });
     }
@@ -1802,6 +2104,7 @@ function App() {
 
   function endTrimDrag() {
     trimDragRef.current = null;
+    setSnapGuide(null);
     finishEditTransaction();
   }
 
@@ -1813,6 +2116,7 @@ function App() {
     if (busy || projectBusy || recoveryPending) return;
     event.preventDefault();
     event.stopPropagation();
+    setSnapGuide(null);
     const width = event.currentTarget.parentElement?.getBoundingClientRect().width ?? 0;
     if (width <= 0) return;
 
@@ -1840,15 +2144,33 @@ function App() {
     const drag = musicTrimDragRef.current;
     if (!drag) return;
     const delta = (event.clientX - drag.startX) * drag.secondsPerPixel;
-    const sourceTime =
+    const currentDisplayedSegment = displayedMusicSegments.find(
+      (item) => item.segment.id === drag.segmentId,
+    );
+    const owner = `music:${drag.segmentId}`;
+    const pointerX = timelineContentX(event.clientX);
+    const snap = nearestTimelineSnapPoint(pointerX, owner, true);
+    setSnapGuide(snap ? { x: snap.x, time: snap.time } : null);
+    let sourceTime =
       drag.edge === "start"
         ? drag.initialSegment.inPoint + delta
         : drag.initialSegment.outPoint + delta;
+    if (snap && currentDisplayedSegment) {
+      sourceTime =
+        drag.edge === "start"
+          ? drag.initialSegment.inPoint +
+            (snap.time - currentDisplayedSegment.start)
+          : drag.initialSegment.outPoint +
+            (snap.time -
+              currentDisplayedSegment.start -
+              currentDisplayedSegment.duration);
+    }
     updateMusicTrim(drag.segmentId, drag.edge, sourceTime);
   }
 
   function endMusicTrimDrag() {
     musicTrimDragRef.current = null;
+    setSnapGuide(null);
     finishEditTransaction();
   }
 
@@ -1958,10 +2280,11 @@ function App() {
     const reordered = [...currentClips];
     const [moved] = reordered.splice(sourceIndex, 1);
     reordered.splice(targetIndex, 0, moved);
+    const normalized = normalizeClipTransitions(reordered);
     const selectedId = activeClip?.id;
-    commitClips(reordered);
+    commitClips(normalized);
     if (selectedId) {
-      setPreviewIndex(reordered.findIndex((clip) => clip.id === selectedId));
+      setPreviewIndex(normalized.findIndex((clip) => clip.id === selectedId));
     }
     setPlaying(false);
   }
@@ -1983,8 +2306,8 @@ function App() {
     const position = getEditPosition();
     if (position === null) return;
     if (
-      position <= activeClip.sourceIn + 0.1 * activeClip.speed ||
-      position >= activeClip.sourceOut - 0.1 * activeClip.speed
+      position <= activeClip.sourceIn + minimumTrimDuration ||
+      position >= activeClip.sourceOut - minimumTrimDuration
     ) {
       setNotice(
         `Переместите предпросмотр внутрь текущего фрагмента, чтобы задать ${edge === "start" ? "начало" : "конец"}.`,
@@ -2020,19 +2343,27 @@ function App() {
       return;
     }
 
-    const elapsedBeforeClip = clipsRef.current
-      .slice(0, previewIndex)
-      .reduce((total, clip) => total + clipLength(clip), 0);
+    const currentClips = clipsRef.current;
+    const clipIndex = currentClips.findIndex((clip) => clip.id === activeClip.id);
+    if (clipIndex < 0) return;
+    const nextClips = normalizeClipTransitions([
+      ...currentClips.slice(0, clipIndex),
+      ...splitClips,
+      ...currentClips.slice(clipIndex + 1),
+    ]);
+    const splitValidation = validateTimeline(nextClips);
+    if (splitValidation) {
+      setNotice(splitValidation);
+      return;
+    }
+
+    const elapsedBeforeClip = timelineClipStart(nextClips, clipIndex);
     const timelinePosition =
       elapsedBeforeClip + (position - activeClip.sourceIn) / activeClip.speed;
     pendingSeekRef.current = { clipId: activeClip.id, sourceTime: position };
     pendingPlayheadRef.current = timelinePosition;
     setPlayhead(timelinePosition);
-    commitClips((current) => {
-      const index = current.findIndex((clip) => clip.id === activeClip.id);
-      if (index < 0) return current;
-      return [...current.slice(0, index), ...splitClips, ...current.slice(index + 1)];
-    });
+    commitClips(nextClips);
     setNotice(`Клип разрезан на отметке ${formatTime(position)}.`);
   }
 
@@ -2060,7 +2391,9 @@ function App() {
   function removeClip(index: number) {
     const currentClips = clipsRef.current;
     if (index < 0 || index >= currentClips.length) return;
-    const nextClips = currentClips.filter((_, clipIndex) => clipIndex !== index);
+    const nextClips = normalizeClipTransitions(
+      currentClips.filter((_, clipIndex) => clipIndex !== index),
+    );
     pendingSeekRef.current = null;
     pendingPlayheadRef.current = null;
     if (currentClips[index].id === cropModeClipId) {
@@ -2095,7 +2428,10 @@ function App() {
         filters: [{ name: "Видео MP4", extensions: ["mp4"] }],
       });
       if (!outputPath) return;
-      setExportDialogOpen(false);
+      setExportOutputPath(outputPath);
+      setExportDialogPhase("rendering");
+      setExportError("");
+      cancelExportRequestedRef.current = false;
       stopListening = await listen<ExportProgress>("export-progress", (event) => {
         setProgress(event.payload);
       });
@@ -2107,6 +2443,7 @@ function App() {
           path: clip.path,
           sourceIn: clip.sourceIn,
           sourceOut: clip.sourceOut,
+          transitionIn: clip.transitionIn ?? "none",
           speed: clip.speed,
           crop: clip.crop,
           volume: clip.volume,
@@ -2128,13 +2465,21 @@ function App() {
         outputPath,
         options: exportOptions,
       });
+      setProgress({ percent: 100, message: "Экспорт завершён" });
+      setExportDialogPhase("complete");
       setNotice(
         result.sizeBytes === null
           ? `${result.sizeError ?? "Видео сохранено, но размер определить не удалось."} ${outputPath}`
           : `Видео сохранено · ${formatFileSize(result.sizeBytes)}: ${outputPath}`,
       );
     } catch (error) {
-      setErrorNotice(localizedError(error, "Не удалось выполнить экспорт. Проверьте путь сохранения."));
+      const message = localizedError(
+        error,
+        "Не удалось выполнить экспорт. Проверьте путь сохранения.",
+      );
+      setExportError(message);
+      setExportDialogPhase(cancelExportRequestedRef.current ? "cancelled" : "failed");
+      setErrorNotice(message);
     } finally {
       stopListening?.();
       setBusy(false);
@@ -2152,14 +2497,35 @@ function App() {
       return;
     }
     setNotice("");
+    setExportDialogPhase("settings");
+    setExportOutputPath(null);
+    setExportError("");
+    setProgress(null);
+    cancelExportRequestedRef.current = false;
     setExportDialogOpen(true);
   }
 
   async function cancelExport() {
     try {
+      cancelExportRequestedRef.current = true;
       await invoke("cancel_export");
     } catch {
-      setErrorNotice("Не удалось отменить экспорт.");
+      cancelExportRequestedRef.current = false;
+      const message = "Не удалось отменить экспорт.";
+      setExportError(message);
+      setExportDialogPhase("failed");
+      setErrorNotice(message);
+    }
+  }
+
+  async function openExportFolder() {
+    if (!exportOutputPath) return;
+    try {
+      await invoke("open_export_folder", { path: exportOutputPath });
+    } catch (error) {
+      const message = localizedError(error, "Не удалось открыть папку с файлом экспорта.");
+      setExportError(message);
+      setErrorNotice(message);
     }
   }
 
@@ -2187,7 +2553,15 @@ function App() {
     if (!activeClip || advancedClipId.current === activeClip.id) return;
     advancedClipId.current = activeClip.id;
     if (previewIndex + 1 < clips.length) {
-      setPreviewIndex((current) => current + 1);
+      const nextIndex = previewIndex + 1;
+      const nextClip = clips[nextIndex];
+      const overlap = transitionDuration(nextClip.transitionIn);
+      const sourceTime = nextClip.sourceIn + overlap * nextClip.speed;
+      const timelinePosition = timelineClipStart(clips, nextIndex) + overlap;
+      pendingSeekRef.current = { clipId: nextClip.id, sourceTime };
+      pendingPlayheadRef.current = timelinePosition;
+      setPlayhead(timelinePosition);
+      setPreviewIndex(nextIndex);
     } else {
       setPlaying(false);
       if (videoRef.current && activeClip) {
@@ -2225,11 +2599,7 @@ function App() {
       )}
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </div>
+          <FrameMark className="brand-mark" />
           <span>frame</span>
           <span className="brand-divider" />
           {editingProjectName ? (
@@ -2528,36 +2898,44 @@ function App() {
                   key={`${activeClip.id}:${activeClip.path}`}
                   ref={videoRef}
                   className={`preview-video ${previewCrop ? "preview-video-cropped" : ""}`}
-                  style={
-                    previewCrop
+                  style={{
+                    ...(previewCrop
                       ? {
                           width: `${100 / previewCrop.width}%`,
                           height: `${100 / previewCrop.height}%`,
                           left: `${(-previewCrop.x * 100) / previewCrop.width}%`,
                           top: `${(-previewCrop.y * 100) / previewCrop.height}%`,
                         }
-                      : undefined
-                  }
+                      : {}),
+                    opacity: outgoingTransitionOpacity,
+                  }}
                   src={convertFileSrc(activeClip.path)}
                   onTimeUpdate={(event) => {
-                    const elapsedBeforeClip = clips
-                      .slice(0, previewIndex)
-                      .reduce((total, clip) => total + clipLength(clip), 0);
+                    const elapsedBeforeClip = timelineClipStart(clips, previewIndex);
                     const clipTimelinePosition = Math.max(
                       0,
                       (event.currentTarget.currentTime - activeClip.sourceIn) / activeClip.speed,
                     );
+                    const timelinePosition = elapsedBeforeClip + clipTimelinePosition;
+                    const transition = locateTimelinePosition(clips, timelinePosition)?.transition;
+                    const outgoingVolumeFactor = transition
+                      ? transition.type === "fade-black"
+                        ? Math.max(0, 1 - transition.progress * 2)
+                        : 1 - transition.progress
+                      : 1;
                     event.currentTarget.volume = clipAudioVolume(
                       activeClip,
                       clipTimelinePosition,
-                    );
-                    setPlayhead(
-                      elapsedBeforeClip +
-                        clipTimelinePosition,
-                    );
+                    ) * outgoingVolumeFactor;
+                    setPlayhead(timelinePosition);
                     if (
                       event.currentTarget.currentTime >=
-                      activeClip.sourceOut - 0.04 * activeClip.speed
+                      activeClip.sourceOut -
+                        (clips[previewIndex + 1]?.transitionIn &&
+                        clips[previewIndex + 1]?.transitionIn !== "none"
+                          ? 0.001
+                          : 0.04) *
+                          activeClip.speed
                     ) {
                       event.currentTarget.pause();
                       advancePreview();
@@ -2570,6 +2948,41 @@ function App() {
                   }
                   onEnded={advancePreview}
                 />
+                {transitionIncomingClip &&
+                  !missingMediaPaths.has(transitionIncomingClip.path) && (
+                    <video
+                      key={`transition:${transitionIncomingClip.id}:${transitionIncomingClip.path}`}
+                      ref={transitionVideoRef}
+                      className={`preview-video preview-transition-video ${transitionIncomingClip.crop ? "preview-video-cropped" : ""}`}
+                      style={{
+                        ...(transitionIncomingClip.crop
+                          ? {
+                              width: `${100 / transitionIncomingClip.crop.width}%`,
+                              height: `${100 / transitionIncomingClip.crop.height}%`,
+                              left: `${(-transitionIncomingClip.crop.x * 100) / transitionIncomingClip.crop.width}%`,
+                              top: `${(-transitionIncomingClip.crop.y * 100) / transitionIncomingClip.crop.height}%`,
+                            }
+                          : {}),
+                        opacity: incomingTransitionOpacity,
+                      }}
+                      src={convertFileSrc(transitionIncomingClip.path)}
+                      playsInline
+                      preload="auto"
+                      aria-hidden="true"
+                      onError={() =>
+                        setNotice(
+                          "Это видео можно экспортировать, но его кодек может не поддерживаться для предпросмотра на этом компьютере.",
+                        )
+                      }
+                    />
+                  )}
+                {transitionBlackOpacity > 0 && (
+                  <div
+                    className="preview-transition-black"
+                    style={{ opacity: transitionBlackOpacity }}
+                    aria-hidden="true"
+                  />
+                )}
               </div>
             ) : activeClip ? (
               <div className="missing-preview">
@@ -2585,11 +2998,7 @@ function App() {
               </div>
             ) : (
               <div className="preview-empty">
-                <div className="preview-logo" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </div>
+                <FrameMark className="preview-logo" />
                 <p>Начните создавать своё видео.</p>
                 <span>Добавьте видео, чтобы начать монтаж.</span>
               </div>
@@ -2966,6 +3375,45 @@ function App() {
                       </div>
                     </dl>
                   </section>
+                  {hasTransitionNeighbor && (
+                    <section className="inspector-section transition-controls">
+                      <h3>Плавный переход</h3>
+                      <p className="inspector-help">
+                        {previewIndex > 0
+                          ? `${clips[previewIndex - 1].name} → ${activeClip.name}`
+                          : `${activeClip.name} → ${clips[previewIndex + 1].name}`}
+                      </p>
+                      <select
+                        className="transition-select"
+                        value={selectedTransition}
+                        aria-label="Тип плавного перехода"
+                        disabled={
+                          busy ||
+                          projectBusy ||
+                          (!transitionBoundaryValid && selectedTransition === "none")
+                        }
+                        onChange={(event) =>
+                          updateClipTransition(
+                            transitionBoundaryIndex,
+                            event.currentTarget.value as ClipTransition,
+                          )
+                        }
+                      >
+                        <option value="none">Нет</option>
+                        <option value="dissolve" disabled={!transitionBoundaryValid}>
+                          Растворение · 0,5 с
+                        </option>
+                        <option value="fade-black" disabled={!transitionBoundaryValid}>
+                          Через чёрный · 0,5 с
+                        </option>
+                      </select>
+                      {!transitionBoundaryValid && selectedTransition === "none" && (
+                        <p className="inspector-help">
+                          Для перехода оба фрагмента должны длиться не менее 0,5 с.
+                        </p>
+                      )}
+                    </section>
+                  )}
                   <section className="inspector-section">
                     <h3>Обрезка</h3>
                     <div className="inspector-trim-fields">
@@ -3015,7 +3463,10 @@ function App() {
                             )}
                             max={activeClip.duration}
                             step="0.1"
-                            value={activeClip.sourceOut.toFixed(1)}
+                            value={Math.min(
+                              Number(activeClip.sourceOut.toFixed(1)),
+                              activeClip.duration,
+                            )}
                             aria-label={`Конец фрагмента в секундах для клипа ${activeClip.name}`}
                             disabled={busy || projectBusy}
                             onChange={(event) =>
@@ -3409,7 +3860,10 @@ function App() {
                       className="timeline-ruler-segment"
                       key={clip.id}
                       data-clip-index={segment.index}
-                      style={{ width: `${segment.width}px` }}
+                      style={{
+                        left: `${segment.left}px`,
+                        width: `${segment.width}px`,
+                      }}
                     >
                       <span>{formatTime(segment.startTime)}</span>
                       <span>{formatTime(segment.startTime + clipLength(clip))}</span>
@@ -3417,6 +3871,13 @@ function App() {
                   );
                 })}
               </div>
+              {snapGuide && (
+                <div
+                  className="timeline-snap-guide"
+                  style={{ left: `${snapGuide.x}px` }}
+                  aria-hidden="true"
+                />
+              )}
               <div className="timeline-track" style={{ width: `${timelineWidth}px` }}>
                 <div
                   className="timeline-playhead"
@@ -3439,7 +3900,11 @@ function App() {
                         className={`clip-card ${previewIndex === index ? "clip-active" : ""} ${missingMediaPaths.has(clip.path) ? "clip-missing" : ""}`}
                         key={clip.id}
                         data-clip-index={index}
-                        style={{ width: `${segment.width}px` }}
+                        style={{
+                          left: `${segment.left}px`,
+                          width: `${segment.width}px`,
+                          zIndex: index + 1,
+                        }}
                         onClick={(event) => {
                           if (!projectBusy && !(event.target as HTMLElement).closest("button")) {
                             selectClip(index);
@@ -3457,6 +3922,26 @@ function App() {
                         }}
                       >
                         <div className="clip-topline">
+                          {clip.transitionIn && clip.transitionIn !== "none" && (
+                            <span
+                              className={`clip-transition-indicator transition-${clip.transitionIn}`}
+                              title={
+                                clip.transitionIn === "dissolve"
+                                  ? "Растворение · 0,5 с"
+                                  : "Через чёрный · 0,5 с"
+                              }
+                              role="img"
+                              aria-label={
+                                clip.transitionIn === "dissolve"
+                                  ? "Переход: растворение, 0,5 секунды"
+                                  : "Переход: через чёрный, 0,5 секунды"
+                              }
+                            >
+                              <svg viewBox="0 0 16 16" aria-hidden="true">
+                                <path d="M2 5h9L8.5 2.5M11 5 8.5 7.5M14 11H5l2.5-2.5M5 11l2.5 2.5" />
+                              </svg>
+                            </span>
+                          )}
                           <button
                             className="clip-title"
                             draggable={!busy}
@@ -3528,6 +4013,13 @@ function App() {
                     disabled={busy || projectBusy || recoveryPending}
                     aria-label="Добавить видео"
                     title="Добавить видеоклип"
+                    style={{
+                      left: `${timelineSegments.length
+                        ? timelineSegments[timelineSegments.length - 1].left +
+                          timelineSegments[timelineSegments.length - 1].width +
+                          TIMELINE_GAP
+                        : TIMELINE_TRACK_LABEL_WIDTH}px`,
+                    }}
                   >
                     +
                   </button>
@@ -3666,7 +4158,12 @@ function App() {
         <div
           className="export-dialog-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setExportDialogOpen(false);
+            if (
+              event.target === event.currentTarget &&
+              exportDialogPhase !== "rendering"
+            ) {
+              setExportDialogOpen(false);
+            }
           }}
         >
           <section
@@ -3674,109 +4171,209 @@ function App() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="export-dialog-title"
+            aria-busy={exportDialogPhase === "rendering"}
           >
             <div className="export-dialog-heading">
               <div>
                 <span className="eyebrow">СОХРАНЕНИЕ ВИДЕО</span>
-                <h2 id="export-dialog-title">Настройки экспорта</h2>
+                <h2 id="export-dialog-title">
+                  {exportDialogPhase === "settings"
+                    ? "Настройки экспорта"
+                    : exportDialogPhase === "rendering"
+                      ? "Создание MP4"
+                      : exportDialogPhase === "complete"
+                        ? "Экспорт завершён"
+                        : exportDialogPhase === "cancelled"
+                          ? "Экспорт отменён"
+                          : "Не удалось экспортировать"}
+                </h2>
               </div>
               <button
                 type="button"
-                aria-label="Закрыть настройки экспорта"
+                aria-label="Закрыть окно экспорта"
+                disabled={exportDialogPhase === "rendering"}
                 onClick={() => setExportDialogOpen(false)}
               >
                 ×
               </button>
             </div>
-            <p className="export-dialog-format font-mono">MP4 · H.264 · AAC · Rec.709 SDR</p>
-            <label className="export-option">
-              <span>Разрешение</span>
-              <select
-                value={exportOptions.resolution}
-                onChange={(event) => {
-                  const resolution = event.currentTarget.value as ExportOptions["resolution"];
-                  setExportOptions((options) => ({
-                    ...options,
-                    resolution,
-                  }));
-                }}
-              >
-                <option value="720p">720p · 1280 × 720</option>
-                <option value="1080p">1080p · 1920 × 1080</option>
-                <option value="4k">4K · 3840 × 2160</option>
-              </select>
-            </label>
-            <label className="export-option">
-              <span>Частота кадров</span>
-              <select
-                value={exportOptions.frameRate}
-                onChange={(event) => {
-                  const frameRate = event.currentTarget.value as ExportOptions["frameRate"];
-                  setExportOptions((options) => ({
-                    ...options,
-                    frameRate,
-                  }));
-                }}
-              >
-                <option value="source">Как в первом видео</option>
-                <option value="30">30 кадров/с</option>
-                <option value="60">60 кадров/с</option>
-              </select>
-            </label>
-            <label className="export-option">
-              <span>Качество</span>
-              <select
-                value={exportOptions.quality}
-                onChange={(event) => {
-                  const quality = event.currentTarget.value as ExportOptions["quality"];
-                  setExportOptions((options) => ({
-                    ...options,
-                    quality,
-                  }));
-                }}
-              >
-                <option value="standard">Обычное · меньше размер файла</option>
-                <option value="high">Высокое · больше размер файла</option>
-              </select>
-            </label>
-            <div className="export-estimate" aria-live="polite">
-              <span>Длительность</span>
-              <strong className="font-mono">{formatTime(totalDuration)}</strong>
-              <span>Примерный размер</span>
-              <strong className="font-mono">
-                ≈{" "}
-                {formatFileSize(
-                  estimateExportSizeBytes(
-                    totalDuration,
-                    exportOptions.resolution,
-                    exportOptions.frameRate,
-                    exportOptions.quality,
-                    clips[0]?.frameRate ?? 30,
-                  ),
+            {exportDialogPhase === "settings" ? (
+              <>
+                <p className="export-dialog-format font-mono">MP4 · H.264 · AAC · Rec.709 SDR</p>
+                <label className="export-option">
+                  <span>Разрешение</span>
+                  <select
+                    value={exportOptions.resolution}
+                    onChange={(event) => {
+                      const resolution = event.currentTarget.value as ExportOptions["resolution"];
+                      setExportOptions((options) => ({ ...options, resolution }));
+                    }}
+                  >
+                    <option value="720p">720p · 1280 × 720</option>
+                    <option value="1080p">1080p · 1920 × 1080</option>
+                    <option value="4k">4K · 3840 × 2160</option>
+                  </select>
+                </label>
+                <label className="export-option">
+                  <span>Частота кадров</span>
+                  <select
+                    value={exportOptions.frameRate}
+                    onChange={(event) => {
+                      const frameRate = event.currentTarget.value as ExportOptions["frameRate"];
+                      setExportOptions((options) => ({ ...options, frameRate }));
+                    }}
+                  >
+                    <option value="source">Как в первом видео</option>
+                    <option value="30">30 кадров/с</option>
+                    <option value="60">60 кадров/с</option>
+                  </select>
+                </label>
+                <label className="export-option">
+                  <span>Качество</span>
+                  <select
+                    value={exportOptions.quality}
+                    onChange={(event) => {
+                      const quality = event.currentTarget.value as ExportOptions["quality"];
+                      setExportOptions((options) => ({ ...options, quality }));
+                    }}
+                  >
+                    <option value="high">Высокое — CRF 18</option>
+                    <option value="balanced">Сбалансированное — CRF 23</option>
+                    <option value="light">Лёгкий файл — CRF 28</option>
+                  </select>
+                </label>
+                <div className="export-estimate" aria-live="polite">
+                  <span>Итоговое разрешение</span>
+                  <strong className="font-mono">
+                    {exportOptions.resolution === "4k"
+                      ? "3840 × 2160"
+                      : exportOptions.resolution === "1080p"
+                        ? "1920 × 1080"
+                        : "1280 × 720"}
+                  </strong>
+                  <span>Длительность</span>
+                  <strong className="font-mono">{formatTime(totalDuration)}</strong>
+                  <span>Примерный размер</span>
+                  <strong className="font-mono">
+                    ≈{" "}
+                    {formatFileSize(
+                      estimateExportSizeBytes(
+                        totalDuration,
+                        exportOptions.resolution,
+                        exportOptions.frameRate,
+                        exportOptions.quality,
+                        clips[0]?.frameRate ?? 30,
+                      ),
+                    )}
+                  </strong>
+                </div>
+                <p className="export-estimate-note">
+                  Фактический размер зависит от движения и деталей в видео.
+                </p>
+                {exportError && <p className="export-dialog-error">{exportError}</p>}
+                <div className="export-dialog-actions">
+                  <button type="button" onClick={() => setExportDialogOpen(false)}>
+                    Отмена
+                  </button>
+                  <button
+                    type="button"
+                    className="button-primary"
+                    onClick={() => void exportMp4()}
+                    disabled={busy}
+                  >
+                    Начать экспорт
+                  </button>
+                </div>
+              </>
+            ) : exportDialogPhase === "rendering" ? (
+              <div className="export-dialog-state" role="status" aria-live="polite">
+                <p>{progress?.message ?? "Подготовка видео"}</p>
+                <div className="export-dialog-progress">
+                  <span
+                    style={{
+                      transform: `scaleX(${(progress?.percent ?? 0) / 100})`,
+                    }}
+                  />
+                </div>
+                <strong className="export-dialog-percent">{progress?.percent ?? 0}%</strong>
+                {exportOutputPath && (
+                  <p className="export-dialog-path" title={exportOutputPath}>
+                    {exportOutputPath}
+                  </p>
                 )}
-              </strong>
-            </div>
-            <p className="export-estimate-note">
-              Фактический размер зависит от движения и деталей в видео.
-            </p>
-            <div className="export-dialog-actions">
-              <button type="button" onClick={() => setExportDialogOpen(false)}>
-                Отмена
-              </button>
-              <button
-                type="button"
-                className="button-primary"
-                onClick={() => void exportMp4()}
-                disabled={busy}
-              >
-                Выбрать место…
-              </button>
-            </div>
+                {exportError && <p className="export-dialog-error">{exportError}</p>}
+                <div className="export-dialog-actions">
+                  <button type="button" className="cancel-export" onClick={() => void cancelExport()}>
+                    Отмена
+                  </button>
+                </div>
+              </div>
+            ) : exportDialogPhase === "complete" ? (
+              <div className="export-dialog-state">
+                <p className="export-dialog-success">
+                  Видео успешно создано
+                  {progress?.message === "Экспорт завершён" &&
+                    exportOutputPath &&
+                    ` · ${exportOutputPath.split(/[\\/]/).pop()}`}
+                </p>
+                {exportOutputPath && (
+                  <p className="export-dialog-path" title={exportOutputPath}>
+                    {exportOutputPath}
+                  </p>
+                )}
+                <div className="export-dialog-actions">
+                  <button type="button" onClick={() => setExportDialogOpen(false)}>
+                    Закрыть
+                  </button>
+                  <button type="button" className="button-primary" onClick={() => void openExportFolder()}>
+                    Открыть папку с файлом
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="export-dialog-state">
+                <p className={exportDialogPhase === "failed" ? "export-dialog-error" : ""}>
+                  {exportDialogPhase === "cancelled"
+                    ? "Экспорт остановлен. Временный файл удалён."
+                    : exportError || "Экспорт не завершён."}
+                </p>
+                {exportDialogPhase === "cancelled" ? (
+                  <div className="export-dialog-actions">
+                    <button type="button" onClick={() => setExportDialogOpen(false)}>
+                      Закрыть
+                    </button>
+                    <button
+                      type="button"
+                      className="button-primary"
+                      onClick={() => setExportDialogPhase("settings")}
+                    >
+                      Вернуться к настройкам
+                    </button>
+                  </div>
+                ) : (
+                  <div className="export-dialog-actions">
+                    <button type="button" onClick={() => setExportDialogOpen(false)}>
+                      Закрыть
+                    </button>
+                    <button
+                      type="button"
+                      className="button-primary"
+                      onClick={() => {
+                        setExportError("");
+                        setExportDialogPhase("settings");
+                      }}
+                    >
+                      Повторить
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         </div>
       )}
 
-      {(notice || progress) && (
+      {!exportDialogOpen && (notice || progress) && (
         <div
           className={`notice ${noticeIsError && !busy ? "notice-error" : ""}`}
           role={noticeIsError && !busy ? "alert" : "status"}
@@ -3785,7 +4382,7 @@ function App() {
           {busy && progress && (
             <>
               <div className="export-progress">
-                <span style={{ width: `${progress.percent}%` }} />
+                <span style={{ transform: `scaleX(${progress.percent / 100})` }} />
               </div>
               <strong>{progress.percent}%</strong>
               <button className="cancel-export" onClick={() => void cancelExport()}>

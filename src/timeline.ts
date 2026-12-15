@@ -5,6 +5,10 @@ export interface CropRect {
   height: number;
 }
 
+export type ClipTransition = "none" | "dissolve" | "fade-black";
+
+export const CLIP_TRANSITION_DURATION = 0.5;
+
 export interface TimelineClip {
   id: string;
   path: string;
@@ -21,6 +25,7 @@ export interface TimelineClip {
   volume: number;
   audioFadeIn: number;
   audioFadeOut: number;
+  transitionIn?: ClipTransition;
 }
 
 export interface MusicTrack {
@@ -240,9 +245,10 @@ export function clampClipTrim(
   clip: TimelineClip,
   edge: "start" | "end",
   value: number,
+  minimumSourceDuration = 0.1,
 ): Pick<TimelineClip, "sourceIn" | "sourceOut"> {
   const sourceDuration = Math.max(0, clip.duration);
-  const minimumLength = Math.min(0.1, sourceDuration);
+  const minimumLength = Math.min(Math.max(0, minimumSourceDuration), sourceDuration);
   const maximumStart = Math.max(0, sourceDuration - minimumLength);
   const sourceIn = Math.min(Math.max(clip.sourceIn, 0), maximumStart);
   const sourceOut = Math.min(
@@ -312,18 +318,55 @@ export function splitClipAt(
       sourceIn: position,
       audioFadeIn: 0,
       audioFadeOut: Math.min(clip.audioFadeOut, rightDuration),
+      transitionIn: "none",
     },
   ];
 }
 
+export function transitionDuration(transition: ClipTransition | undefined): number {
+  return transition && transition !== "none" ? CLIP_TRANSITION_DURATION : 0;
+}
+
+export function timelineClipStart(clips: TimelineClip[], clipIndex: number): number {
+  let start = 0;
+  for (let index = 0; index < clipIndex; index += 1) {
+    start += clipLength(clips[index]) - transitionDuration(clips[index + 1]?.transitionIn);
+  }
+  return start;
+}
+
 export function timelineDuration(clips: TimelineClip[]): number {
-  return clips.reduce((total, clip) => total + clipLength(clip), 0);
+  return clips.reduce((total, clip) => total + clipLength(clip), 0) -
+    clips.reduce((total, clip) => total + transitionDuration(clip.transitionIn), 0);
+}
+
+export function normalizeClipTransitions(clips: TimelineClip[]): TimelineClip[] {
+  return clips.map((clip, index) => {
+    if (!clip.transitionIn || clip.transitionIn === "none") return clip;
+    if (
+      index === 0 ||
+      clipLength(clips[index - 1]) < CLIP_TRANSITION_DURATION ||
+      clipLength(clip) < CLIP_TRANSITION_DURATION
+    ) {
+      return { ...clip, transitionIn: "none" };
+    }
+    return clip;
+  });
 }
 
 export interface TimelineLocation {
   clipIndex: number;
   sourceTime: number;
   timelineTime: number;
+  transition?: {
+    fromClipIndex: number;
+    toClipIndex: number;
+    duration: number;
+    progress: number;
+    fromSourceTime: number;
+    toSourceTime: number;
+    type: Exclude<ClipTransition, "none">;
+  };
 }
 
 export function locateTimelinePosition(
@@ -334,20 +377,49 @@ export function locateTimelinePosition(
 
   const duration = timelineDuration(clips);
   const timelineTime = Math.min(Math.max(position, 0), Math.max(0, duration - 0.001));
-  let elapsed = 0;
+  for (let clipIndex = 0; clipIndex < clips.length; clipIndex += 1) {
+    const transition = clips[clipIndex].transitionIn;
+    if (clipIndex > 0 && transition && transition !== "none") {
+      const duration = transitionDuration(transition);
+      const start = timelineClipStart(clips, clipIndex);
+      if (timelineTime >= start && timelineTime < start + duration) {
+        const fromClip = clips[clipIndex - 1];
+        const toClip = clips[clipIndex];
+        const progress = (timelineTime - start) / duration;
+        const fromSourceTime =
+          fromClip.sourceOut - duration * fromClip.speed + progress * duration * fromClip.speed;
+        const toSourceTime = toClip.sourceIn + progress * duration * toClip.speed;
+        return {
+          clipIndex: clipIndex - 1,
+          sourceTime: fromSourceTime,
+          timelineTime,
+          transition: {
+            fromClipIndex: clipIndex - 1,
+            toClipIndex: clipIndex,
+            duration,
+            progress,
+            fromSourceTime,
+            toSourceTime,
+            type: transition,
+          },
+        };
+      }
+    }
+  }
 
   for (let clipIndex = 0; clipIndex < clips.length; clipIndex += 1) {
     const clip = clips[clipIndex];
     const length = clipLength(clip);
-    if (timelineTime < elapsed + length || clipIndex === clips.length - 1) {
+    const start = timelineClipStart(clips, clipIndex);
+    if (timelineTime < start + length || clipIndex === clips.length - 1) {
       return {
         clipIndex,
         sourceTime:
-          clip.sourceIn + Math.min(Math.max(0, timelineTime - elapsed), length) * clip.speed,
+          clip.sourceIn +
+          Math.min(Math.max(0, timelineTime - start), length) * clip.speed,
         timelineTime,
       };
     }
-    elapsed += length;
   }
 
   return null;
@@ -356,13 +428,13 @@ export function locateTimelinePosition(
 export function validateTimeline(clips: TimelineClip[]): string | null {
   if (clips.length === 0) return "Добавьте хотя бы один видеоклип.";
 
-  for (const clip of clips) {
+  for (const [clipIndex, clip] of clips.entries()) {
     if (
       !Number.isFinite(clip.sourceIn) ||
       !Number.isFinite(clip.sourceOut) ||
       clip.sourceIn < 0 ||
       clip.sourceOut <= clip.sourceIn ||
-      clip.sourceOut > clip.duration + 0.05
+      clip.sourceOut > clip.duration
     ) {
       return `Проверьте границы фрагмента «${clip.name}».`;
     }
@@ -389,6 +461,23 @@ export function validateTimeline(clips: TimelineClip[]): string | null {
     if (!Number.isFinite(clip.frameRate) || clip.frameRate < 1 || clip.frameRate > 240) {
       return `Проверьте частоту кадров клипа «${clip.name}».`;
     }
+    if (
+      clip.transitionIn !== undefined &&
+      !["none", "dissolve", "fade-black"].includes(clip.transitionIn)
+    ) {
+      return `Проверьте переход клипа «${clip.name}».`;
+    }
+    if (clip.transitionIn && clip.transitionIn !== "none") {
+      if (clipIndex === 0) {
+        return `У первого клипа не может быть перехода с предыдущим клипом.`;
+      }
+      if (
+        clipLength(clips[clipIndex - 1]) < CLIP_TRANSITION_DURATION ||
+        duration < CLIP_TRANSITION_DURATION
+      ) {
+        return `Для перехода клипы «${clips[clipIndex - 1].name}» и «${clip.name}» должны длиться не менее 0,5 с.`;
+      }
+    }
   }
 
   return null;
@@ -411,14 +500,14 @@ export function estimateExportSizeBytes(
   durationSeconds: number,
   resolution: "720p" | "1080p" | "4k",
   frameRate: "source" | "30" | "60",
-  quality: "standard" | "high",
+  quality: "light" | "balanced" | "high",
   sourceFrameRate = 30,
 ): number {
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return 0;
   const expectedVideoBitrateMbps = {
-    "720p": { standard: 4.5, high: 7 },
-    "1080p": { standard: 8, high: 12 },
-    "4k": { standard: 30, high: 45 },
+    "720p": { light: 2.5, balanced: 4.5, high: 7 },
+    "1080p": { light: 4.5, balanced: 8, high: 12 },
+    "4k": { light: 18, balanced: 30, high: 45 },
   }[resolution][quality];
   const outputFrameRate = frameRate === "source" ? sourceFrameRate : Number(frameRate);
   if (!Number.isFinite(outputFrameRate) || outputFrameRate <= 0) return 0;
