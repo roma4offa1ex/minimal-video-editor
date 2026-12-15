@@ -504,6 +504,35 @@ input:focus-visible {
   overflow-x: hidden;
   overflow-y: auto;
   background: #18181b;
+  scrollbar-color: transparent transparent;
+  scrollbar-width: thin;
+}
+
+.inspector-panel:hover,
+.inspector-panel:focus-within {
+  scrollbar-color: #45454d transparent;
+}
+
+.inspector-panel::-webkit-scrollbar {
+  width: 4px;
+  background: transparent;
+}
+
+.inspector-panel::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.inspector-panel::-webkit-scrollbar-thumb {
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.inspector-panel::-webkit-scrollbar-thumb:hover,
+.inspector-panel::-webkit-scrollbar-thumb:active,
+.inspector-panel:focus-within::-webkit-scrollbar-thumb {
+  background: #565660;
 }
 
 .panel-heading,
@@ -803,6 +832,14 @@ input:focus-visible {
   opacity: 0.45;
 }
 
+.clip-audio-controls .clip-fade-controls {
+  margin-top: 12px;
+}
+
+.inspector-crop-action {
+  margin-bottom: 12px;
+}
+
 .crop-aspect-options {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -913,6 +950,49 @@ p {
   font-variant-numeric: tabular-nums;
 }
 
+.media-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  margin-bottom: 9px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: #141416;
+}
+
+.media-tabs button {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 7px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.media-tabs button[aria-selected="true"] {
+  border-color: rgba(129, 140, 248, 0.3);
+  color: #e4e4e7;
+  background: #272631;
+}
+
+.media-tab-count {
+  color: var(--muted);
+  font: 9px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.media-tabs button[aria-selected="true"] .media-tab-count {
+  color: #c7d2fe;
+}
+
 .media-actions {
   display: flex;
   gap: 5px;
@@ -989,6 +1069,8 @@ p {
 .media-list {
   display: grid;
   align-content: start;
+  min-height: 0;
+  flex: 1 1 auto;
   gap: 0;
   margin-top: 0;
   overflow: auto;
@@ -1812,11 +1894,13 @@ p {
 
 .video-track-row {
   display: flex;
+  min-width: 100%;
   align-items: center;
   gap: 4px;
   height: 78px;
   padding-left: 10px;
   border-bottom: 1px solid var(--border);
+  background: #151518;
 }
 
 .music-track-row {

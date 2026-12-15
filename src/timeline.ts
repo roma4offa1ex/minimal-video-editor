@@ -236,6 +236,40 @@ export function clipLength(clip: TimelineClip): number {
   return (clip.sourceOut - clip.sourceIn) / clip.speed;
 }
 
+export function clampClipTrim(
+  clip: TimelineClip,
+  edge: "start" | "end",
+  value: number,
+): Pick<TimelineClip, "sourceIn" | "sourceOut"> {
+  const sourceDuration = Math.max(0, clip.duration);
+  const minimumLength = Math.min(0.1, sourceDuration);
+  const maximumStart = Math.max(0, sourceDuration - minimumLength);
+  const sourceIn = Math.min(Math.max(clip.sourceIn, 0), maximumStart);
+  const sourceOut = Math.min(
+    Math.max(clip.sourceOut, sourceIn + minimumLength),
+    sourceDuration,
+  );
+  const requestedValue = Number.isFinite(value)
+    ? value
+    : edge === "start"
+      ? sourceIn
+      : sourceOut;
+
+  if (edge === "start") {
+    return {
+      sourceIn: Math.min(Math.max(requestedValue, 0), sourceOut - minimumLength),
+      sourceOut,
+    };
+  }
+  return {
+    sourceIn,
+    sourceOut: Math.min(
+      Math.max(requestedValue, sourceIn + minimumLength),
+      sourceDuration,
+    ),
+  };
+}
+
 export function clipAudioVolume(clip: TimelineClip, timelinePosition: number): number {
   const duration = clipLength(clip);
   if (!Number.isFinite(timelinePosition) || timelinePosition < 0 || timelinePosition >= duration) {

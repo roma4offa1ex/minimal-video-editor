@@ -14,6 +14,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   clipAudioVolume,
   clipLength,
+  clampClipTrim,
   cropRectForAspect,
   estimateExportSizeBytes,
   formatFileSize,
@@ -103,6 +104,37 @@ interface TimelinePreviewSource {
   path: string;
   start: number;
   duration: number;
+}
+
+const TIMELINE_GAP = 4;
+const TIMELINE_MIN_CLIP_WIDTH = 80;
+const TIMELINE_TRACK_LABEL_WIDTH = 70;
+
+function timelineContentWidthAtScale(
+  clips: TimelineClip[],
+  musicSegmentDurations: number[],
+  scale: number,
+): number {
+  const clipWidths = clips.map((clip) =>
+    Math.max(TIMELINE_MIN_CLIP_WIDTH, clipLength(clip) * scale),
+  );
+  const videoWidth = clips.length
+    ? TIMELINE_TRACK_LABEL_WIDTH +
+      clipWidths.reduce((total, width) => total + width, 0) +
+      Math.max(0, clips.length - 1) * TIMELINE_GAP +
+      44
+    : 44;
+  const musicWidth = musicSegmentDurations.length
+    ? TIMELINE_TRACK_LABEL_WIDTH +
+      musicSegmentDurations.reduce(
+        (total, duration) =>
+          total + Math.max(TIMELINE_MIN_CLIP_WIDTH, duration * scale),
+        0,
+      ) +
+      Math.max(0, musicSegmentDurations.length - 1) * TIMELINE_GAP +
+      2
+    : 1;
+  return Math.max(1, videoWidth, musicWidth);
 }
 
 function timelineFilmstripKey(clip: TimelineClip): string {
@@ -277,6 +309,7 @@ function App() {
   const [playhead, setPlayhead] = useState(0);
   const [musicSelected, setMusicSelected] = useState(false);
   const [selectedMusicSegmentId, setSelectedMusicSegmentId] = useState<string | null>(null);
+  const [mediaTab, setMediaTab] = useState<"video" | "audio">("video");
   const [inspectorTab, setInspectorTab] = useState<"video" | "audio">("video");
   const [busy, setBusy] = useState(false);
   const [projectBusy, setProjectBusy] = useState(false);
@@ -342,6 +375,7 @@ function App() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const workspaceRef = useRef<HTMLElement>(null);
   const previewStageRef = useRef<HTMLDivElement>(null);
+  const timelineScrollRef = useRef<HTMLDivElement>(null);
   const workspaceResizeRef = useRef<WorkspaceResizeDrag | null>(null);
   const advancedClipId = useRef<string | null>(null);
   const pendingSeekRef = useRef<PendingSeek | null>(null);
@@ -355,6 +389,9 @@ function App() {
   const timelineScrubbingRef = useRef(false);
   const desktop = isTauri();
   const activeClip = clips[previewIndex];
+  const minimumTrimDuration = activeClip
+    ? Math.min(0.1, activeClip.duration)
+    : 0.1;
   const totalDuration = useMemo(() => timelineDuration(clips), [clips]);
   const timelineError = useMemo(() => validateTimeline(clips), [clips]);
   const musicError = useMemo(() => validateMusicTrack(musicTrack), [musicTrack]);
@@ -373,12 +410,12 @@ function App() {
   );
   const mediaPathsKey = JSON.stringify(mediaPaths);
   const timelineSegments = useMemo<TimelineSegment[]>(() => {
-    let left = 0;
+    let left = TIMELINE_TRACK_LABEL_WIDTH;
     let startTime = 0;
     return clips.map((clip, index) => {
-      const width = Math.max(80, clipLength(clip) * timelineScale);
+      const width = Math.max(TIMELINE_MIN_CLIP_WIDTH, clipLength(clip) * timelineScale);
       const segment = { index, left, width, startTime };
-      left += width + 4;
+      left += width + TIMELINE_GAP;
       startTime += clipLength(clip);
       return segment;
     });
@@ -424,18 +461,10 @@ function App() {
     musicTimeRemaining -= duration;
     musicTimelineStart += duration;
   }
-  const musicVisualWidth =
-    displayedMusicSegments.reduce(
-      (width, item) => width + Math.max(80, item.duration * timelineScale),
-      0,
-    ) +
-    Math.max(0, displayedMusicSegments.length - 1) * 4;
-  const timelineWidth = Math.max(
-    1,
-    (timelineSegments[timelineSegments.length - 1]?.left ?? 0) +
-      (timelineSegments[timelineSegments.length - 1]?.width ?? 0) +
-      44,
-    musicTrack ? musicVisualWidth + 72 : 1,
+  const timelineWidth = timelineContentWidthAtScale(
+    clips,
+    displayedMusicSegments.map(({ duration }) => duration),
+    timelineScale,
   );
   const activeSegment = timelineSegments[previewIndex];
   const activeLength = activeClip ? clipLength(activeClip) : 0;
@@ -782,7 +811,10 @@ function App() {
     musicTrackRef.current = cloneMusicTrack(restored.musicTrack);
     setMusicTrack(cloneMusicTrack(restored.musicTrack));
     setSelectedMusicSegmentId(restored.musicTrack?.segments[0]?.id ?? null);
-    if (hadMusic !== hasMusic) setMusicSelected(hasMusic);
+    if (hadMusic !== hasMusic) {
+      setMusicSelected(hasMusic);
+      setMediaTab(hasMusic ? "audio" : "video");
+    }
     syncHistoryAvailability();
   }
 
@@ -1103,6 +1135,7 @@ function App() {
       }
 
       if (addedClips.length > 0) {
+        setMediaTab("video");
         commitClips((current) => [...current, ...addedClips]);
       }
 
@@ -1141,6 +1174,7 @@ function App() {
       const info = await invoke<AudioInfo>("inspect_audio", { path: selected });
       const name = selected.split(/[\\/]/).pop() || selected;
       const segmentId = `music-segment:${Date.now()}:${Math.random()}`;
+      setMediaTab("audio");
       commitMusicTrack({
         path: selected,
         name,
@@ -1259,11 +1293,13 @@ function App() {
     videoRef.current?.pause();
     audioRef.current?.pause();
     setPlaying(false);
+    setMediaTab("audio");
     setMusicSelected(true);
     setSelectedMusicSegmentId(segmentId);
   }
 
   function selectClip(index: number) {
+    setMediaTab("video");
     setMusicSelected(false);
     setCropModeClipId(null);
     setCropDraft(null);
@@ -1295,6 +1331,7 @@ function App() {
       setMusicTrack(restored.musicTrack);
       setSelectedMusicSegmentId(restored.musicTrack?.segments[0]?.id ?? null);
       setMusicSelected(Boolean(restored.musicTrack));
+      setMediaTab(restored.musicTrack ? "audio" : "video");
       setProjectName(
         restored.name ?? projectNameFromPath(recoveryDraft.projectPath ?? ""),
       );
@@ -1399,6 +1436,7 @@ function App() {
       setProjectName(loadedName);
       setSelectedMusicSegmentId(loadedProject.musicTrack?.segments[0]?.id ?? null);
       setMusicSelected(Boolean(loadedProject.musicTrack));
+      setMediaTab(loadedProject.musicTrack ? "audio" : "video");
       setPreviewIndex(0);
       setPlayhead(0);
       syncHistoryAvailability();
@@ -1540,6 +1578,19 @@ function App() {
       current.map((clip) => (clip.id === id ? updatedClip : clip)),
     );
   }
+
+  function updateClipTrim(
+    id: string,
+    edge: "start" | "end",
+    value: number,
+  ) {
+    const clip = clipsRef.current.find((item) => item.id === id);
+    if (!clip) return;
+    const trim = clampClipTrim(clip, edge, value);
+    if (trim.sourceIn === clip.sourceIn && trim.sourceOut === clip.sourceOut) return;
+    updateClip(id, trim);
+  }
+
   function updateMusicTrack(change: Partial<Pick<MusicTrack, "volume" | "fadeIn" | "fadeOut">>) {
     const current = musicTrackRef.current;
     if (!current) return;
@@ -1552,6 +1603,45 @@ function App() {
     const current = musicTrackRef.current;
     if (!current) return;
     commitMusicTrack(trimMusicSegment(current, segmentId, edge, sourceTime));
+  }
+
+  function fitTimelineToView() {
+    const scroll = timelineScrollRef.current;
+    if (!scroll || totalDuration <= 0 || projectBusy || busy) return;
+
+    const musicSegmentDurations = displayedMusicSegments.map(({ duration }) => duration);
+    const availableWidth = scroll.clientWidth;
+    const minimumScale = 10;
+    const maximumScale = 120;
+    let fittedScale = minimumScale;
+
+    if (
+      timelineContentWidthAtScale(clips, musicSegmentDurations, maximumScale) <=
+      availableWidth
+    ) {
+      fittedScale = maximumScale;
+    } else if (
+      timelineContentWidthAtScale(clips, musicSegmentDurations, minimumScale) <=
+      availableWidth
+    ) {
+      let low = minimumScale;
+      let high = maximumScale;
+      for (let iteration = 0; iteration < 16; iteration += 1) {
+        const candidate = (low + high) / 2;
+        if (
+          timelineContentWidthAtScale(clips, musicSegmentDurations, candidate) <=
+          availableWidth
+        ) {
+          fittedScale = candidate;
+          low = candidate;
+        } else {
+          high = candidate;
+        }
+      }
+    }
+
+    setTimelineScale(Math.max(minimumScale, Math.floor(fittedScale / 5) * 5));
+    scroll.scrollTo({ left: 0, behavior: "smooth" });
   }
 
   function seekToTimeline(position: number) {
@@ -1729,6 +1819,7 @@ function App() {
     videoRef.current?.pause();
     audioRef.current?.pause();
     setPlaying(false);
+    setMediaTab("audio");
     setMusicSelected(true);
     setSelectedMusicSegmentId(segment.id);
     const displayedDuration =
@@ -2233,8 +2324,50 @@ function App() {
             </div>
             <span className="count-badge font-mono">{clips.length + (musicTrack ? 1 : 0)}</span>
           </div>
+          <div
+            className="media-tabs"
+            role="tablist"
+            aria-label="Тип медиафайлов"
+            onKeyDown={(event) => {
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+              event.preventDefault();
+              const nextTab = mediaTab === "video" ? "audio" : "video";
+              setMediaTab(nextTab);
+              document.getElementById(`media-tab-${nextTab}`)?.focus();
+            }}
+          >
+            <button
+              id="media-tab-video"
+              type="button"
+              role="tab"
+              aria-selected={mediaTab === "video"}
+              aria-controls="media-panel-content"
+              tabIndex={mediaTab === "video" ? 0 : -1}
+              onClick={() => setMediaTab("video")}
+            >
+              Видео <span className="media-tab-count">{clips.length}</span>
+            </button>
+            <button
+              id="media-tab-audio"
+              type="button"
+              role="tab"
+              aria-selected={mediaTab === "audio"}
+              aria-controls="media-panel-content"
+              tabIndex={mediaTab === "audio" ? 0 : -1}
+              onClick={() => setMediaTab("audio")}
+            >
+              Аудио <span className="media-tab-count">{musicTrack ? 1 : 0}</span>
+            </button>
+          </div>
           <div className="media-actions">
-            <button type="button" onClick={() => void importVideos()} disabled={projectBusy || busy || recoveryPending}>
+            <button
+              type="button"
+              onClick={() => {
+                setMediaTab("video");
+                void importVideos();
+              }}
+              disabled={projectBusy || busy || recoveryPending}
+            >
               ＋ Видео
             </button>
             <span
@@ -2243,7 +2376,10 @@ function App() {
             >
               <button
                 type="button"
-                onClick={() => void importMusic()}
+                onClick={() => {
+                  setMediaTab("audio");
+                  void importMusic();
+                }}
                 disabled={projectBusy || busy || recoveryPending || Boolean(musicTrack)}
                 title={musicTrack ? "В проекте поддерживается одна музыкальная дорожка." : undefined}
               >
@@ -2251,60 +2387,64 @@ function App() {
               </button>
             </span>
           </div>
-          <div className="media-list">
-            {clips.length === 0 ? (
-              <div className="empty-media">
-                <p>Видео ещё не добавлены</p>
-              </div>
-            ) : (
-              clips.map((clip, index) => {
-                const missing = missingMediaPaths.has(clip.path);
-                return (
-                  <div
-                    className={`media-item ${previewIndex === index && !musicSelected ? "is-selected" : ""} ${missing ? "media-item-missing" : ""}`}
-                    key={clip.id}
-                  >
-                    <button
-                      type="button"
-                      className="media-select"
-                      onClick={() => selectClip(index)}
-                      disabled={projectBusy || recoveryPending}
+          <div
+            className="media-list"
+            id="media-panel-content"
+            role="tabpanel"
+            aria-labelledby={`media-tab-${mediaTab}`}
+          >
+            {mediaTab === "video" ? (
+              clips.length === 0 ? (
+                <div className="empty-media">
+                  <p>Видео ещё не добавлены</p>
+                </div>
+              ) : (
+                clips.map((clip, index) => {
+                  const missing = missingMediaPaths.has(clip.path);
+                  return (
+                    <div
+                      className={`media-item ${previewIndex === index && !musicSelected ? "is-selected" : ""} ${missing ? "media-item-missing" : ""}`}
+                      key={clip.id}
                     >
-                      <span className="media-thumb">▶</span>
-                      <span className="media-meta">
-                        <strong title={clip.name}>{clip.name}</strong>
-                        <small className="font-mono">
-                          {clip.width} × {clip.height} · {formatTime(clipLength(clip))}
-                        </small>
-                      </span>
-                    </button>
-                    {missing && (
-                      <>
-                        <span className="missing-badge">НЕТ ФАЙЛА</span>
-                        <button
-                          type="button"
-                          className="media-relink"
-                          onClick={() => void relinkVideo(clip)}
-                          disabled={projectBusy || busy || recoveryPending}
-                        >
-                          Найти…
-                        </button>
-                      </>
-                    )}
-                  </div>
-                );
-              })
-            )}
-            {musicTrack && (
+                      <button
+                        type="button"
+                        className="media-select"
+                        onClick={() => selectClip(index)}
+                        disabled={projectBusy || recoveryPending}
+                      >
+                        <span className="media-thumb">▶</span>
+                        <span className="media-meta">
+                          <strong title={clip.name}>{clip.name}</strong>
+                          <small className="font-mono">
+                            {clip.width} × {clip.height} · {formatTime(clipLength(clip))}
+                          </small>
+                        </span>
+                      </button>
+                      {missing && (
+                        <>
+                          <span className="missing-badge">НЕТ ФАЙЛА</span>
+                          <button
+                            type="button"
+                            className="media-relink"
+                            onClick={() => void relinkVideo(clip)}
+                            disabled={projectBusy || busy || recoveryPending}
+                          >
+                            Найти…
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })
+              )
+            ) : musicTrack ? (
               <div
                 className={`media-item music-media ${musicSelected ? "is-selected" : ""} ${missingMediaPaths.has(musicTrack.path) ? "media-item-missing" : ""}`}
               >
                 <button
                   type="button"
                   className="media-select"
-                  onClick={() => {
-                    selectMusicSegment(musicTrack.segments[0].id);
-                  }}
+                  onClick={() => selectMusicSegment(musicTrack.segments[0].id)}
                   disabled={projectBusy || recoveryPending}
                 >
                   <span className="media-thumb audio-thumb">♫</span>
@@ -2331,6 +2471,10 @@ function App() {
                     </button>
                   </>
                 )}
+              </div>
+            ) : (
+              <div className="empty-media">
+                <p>Аудио ещё не добавлено</p>
               </div>
             )}
           </div>
@@ -2832,13 +2976,28 @@ function App() {
                             type="number"
                             className="font-mono"
                             min="0"
-                            max={Math.max(0, activeClip.sourceOut - 0.1)}
+                            max={Math.max(
+                              0,
+                              Math.min(activeClip.sourceOut, activeClip.duration) -
+                                minimumTrimDuration,
+                            )}
                             step="0.1"
                             value={activeClip.sourceIn.toFixed(1)}
                             aria-label={`Начало фрагмента в секундах для клипа ${activeClip.name}`}
                             disabled={busy || projectBusy}
                             onChange={(event) =>
-                              updateClip(activeClip.id, { sourceIn: Number(event.target.value) })
+                              updateClipTrim(
+                                activeClip.id,
+                                "start",
+                                event.currentTarget.valueAsNumber,
+                              )
+                            }
+                            onBlur={(event) =>
+                              updateClipTrim(
+                                activeClip.id,
+                                "start",
+                                event.currentTarget.valueAsNumber,
+                              )
                             }
                           />
                           <span className="trim-unit">с</span>
@@ -2850,14 +3009,28 @@ function App() {
                           <input
                             type="number"
                             className="font-mono"
-                            min={activeClip.sourceIn + 0.1}
+                            min={Math.min(
+                              activeClip.duration,
+                              activeClip.sourceIn + minimumTrimDuration,
+                            )}
                             max={activeClip.duration}
                             step="0.1"
                             value={activeClip.sourceOut.toFixed(1)}
                             aria-label={`Конец фрагмента в секундах для клипа ${activeClip.name}`}
                             disabled={busy || projectBusy}
                             onChange={(event) =>
-                              updateClip(activeClip.id, { sourceOut: Number(event.target.value) })
+                              updateClipTrim(
+                                activeClip.id,
+                                "end",
+                                event.currentTarget.valueAsNumber,
+                              )
+                            }
+                            onBlur={(event) =>
+                              updateClipTrim(
+                                activeClip.id,
+                                "end",
+                                event.currentTarget.valueAsNumber,
+                              )
                             }
                           />
                           <span className="trim-unit">с</span>
@@ -2902,13 +3075,12 @@ function App() {
                     </div>
                   </section>
                   <section className="inspector-section">
-                    <h3>Кадрирование</h3>
                     <p className="inspector-help">
                       {activeClip.crop ? "Кадр изменён." : "Показывается весь кадр."}
                     </p>
                     <button
                       type="button"
-                      className="inspector-action"
+                      className="inspector-action inspector-crop-action"
                       onClick={startCrop}
                       disabled={busy || projectBusy}
                     >

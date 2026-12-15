@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   clipLength,
+  clampClipTrim,
   cropRectForAspect,
   clipAudioVolume,
   estimateExportSizeBytes,
@@ -77,6 +78,16 @@ describe("timeline helpers", () => {
 
   it("rejects trim ranges outside the source", () => {
     expect(validateTimeline([{ ...clip, sourceOut: 13 }])).toContain("clip.mp4");
+  });
+
+  it("clamps trim edits to the source duration and minimum segment length", () => {
+    expect(clampClipTrim(clip, "start", -1)).toEqual({ sourceIn: 0, sourceOut: 8 });
+    expect(clampClipTrim(clip, "start", 20)).toEqual({ sourceIn: 7.9, sourceOut: 8 });
+    expect(clampClipTrim(clip, "end", -1)).toEqual({ sourceIn: 2, sourceOut: 2.1 });
+    expect(clampClipTrim({ ...clip, sourceOut: 12.4 }, "end", 12.4)).toEqual({
+      sourceIn: 2,
+      sourceOut: 12,
+    });
   });
 
   it("creates centered crop rectangles for common aspect ratios", () => {
