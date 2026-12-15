@@ -10,6 +10,7 @@ import {
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   clipLength,
   cropRectForAspect,
@@ -241,6 +242,10 @@ function localizedError(error: unknown, fallback: string): string {
   return /[А-Яа-яЁё]/.test(message) ? message : fallback;
 }
 
+function isSupportedVideoPath(path: string): boolean {
+  return /\.(mp4|mov|mkv|webm|avi)$/i.test(path);
+}
+
 function App() {
   const [clips, setClips] = useState<TimelineClip[]>([]);
   const [musicTrack, setMusicTrack] = useState<MusicTrack | null>(null);
@@ -272,6 +277,7 @@ function App() {
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [notice, setNoticeText] = useState("");
   const [noticeIsError, setNoticeIsError] = useState(false);
+  const [fileDragActive, setFileDragActive] = useState(false);
   const [timelineFilmstrips, setTimelineFilmstrips] = useState<Record<string, string>>({});
   const [timelineFilmstripFailures, setTimelineFilmstripFailures] = useState<
     Record<string, boolean>
@@ -977,28 +983,32 @@ function App() {
     return () => audio.removeEventListener("loadedmetadata", seekAudio);
   }, [musicTrack, playhead, playing, totalDuration, missingMediaPaths]);
 
-  async function importVideos() {
+  async function importVideos(droppedPaths?: string[]) {
     if (!desktop) {
       setNotice("Чтобы добавить видео с компьютера, откройте Frame как приложение.");
       return;
     }
-    if (projectBusy) return;
+    if (projectBusy || busy || recoveryPending) return;
     setNotice("");
     try {
-      const selected = await open({
-        title: "Выберите видео",
-        multiple: true,
-        directory: false,
-        filters: [{ name: "Видеофайлы", extensions: ["mp4", "mov", "mkv", "webm", "avi"] }],
-      });
+      const selected =
+        droppedPaths ??
+        (await open({
+          title: "Выберите видео",
+          multiple: true,
+          directory: false,
+          filters: [{ name: "Видеофайлы", extensions: ["mp4", "mov", "mkv", "webm", "avi"] }],
+        }));
       if (!selected) return;
       const paths = Array.isArray(selected) ? selected : [selected];
       let added = 0;
-      const failures: string[] = [];
+      const failures = paths
+        .filter((path) => !isSupportedVideoPath(path))
+        .map((path) => `${path.split(/[\\/]/).pop()}: Поддерживаются MP4, MOV, MKV, WebM и AVI.`);
       const seenPaths = new Set(clipsRef.current.map((clip) => clip.path));
       const addedClips: TimelineClip[] = [];
 
-      for (const path of paths) {
+      for (const path of paths.filter(isSupportedVideoPath)) {
         if (seenPaths.has(path)) continue;
         seenPaths.add(path);
         try {
@@ -1426,6 +1436,50 @@ function App() {
       }
     }
   }
+
+  useEffect(() => {
+    if (!desktop) return;
+
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent(({ payload }) => {
+        if (payload.type === "enter") {
+          setFileDragActive(
+            !projectBusy &&
+              !busy &&
+              !recoveryPending &&
+              payload.paths.some(isSupportedVideoPath),
+          );
+        } else if (payload.type === "leave") {
+          setFileDragActive(false);
+        } else if (payload.type === "drop") {
+          setFileDragActive(false);
+          if (projectBusy || busy || recoveryPending) {
+            setNotice("Дождитесь завершения текущей операции, чтобы добавить видео.");
+            return;
+          }
+          if (!payload.paths.some(isSupportedVideoPath)) {
+            setErrorNotice("Поддерживаются MP4, MOV, MKV, WebM и AVI.");
+            return;
+          }
+          void importVideos(payload.paths);
+        }
+      })
+      .then((stopListening) => {
+        if (cancelled) stopListening();
+        else unlisten = stopListening;
+      })
+      .catch((error: unknown) => {
+        setErrorNotice(localizedError(error, "Не удалось включить перетаскивание видео."));
+      });
+
+    return () => {
+      cancelled = true;
+      setFileDragActive(false);
+      unlisten?.();
+    };
+  }, [desktop, projectBusy, busy, recoveryPending, setErrorNotice, setNotice]);
 
   function seekFromTimelinePointer(clientX: number, clientY: number) {
     const element = document.elementFromPoint(clientX, clientY);
@@ -1903,6 +1957,12 @@ function App() {
         }
       }}
     >
+      {fileDragActive && (
+        <div className="file-drop-overlay" role="status" aria-live="polite">
+          <strong>Отпустите видео, чтобы добавить в проект</strong>
+          <span>Клипы появятся в конце таймлайна</span>
+        </div>
+      )}
       {musicTrack && (
         <audio
           ref={audioRef}
@@ -2802,10 +2862,14 @@ function App() {
           <button
             className="timeline-empty"
             onClick={() => void importVideos()}
-            disabled={projectBusy}
+            disabled={projectBusy || busy || recoveryPending}
+            aria-label="Добавить видео в таймлайн"
           >
             <span className="timeline-empty-icon">＋</span>
-            <span>Добавьте видео, чтобы начать монтаж</span>
+            <span className="timeline-empty-copy">
+              <strong>Добавьте видео, чтобы начать монтаж</strong>
+              <small>Нажмите, чтобы выбрать файл, или перетащите его в окно приложения</small>
+            </span>
           </button>
         ) : (
           <div className="timeline-scroll">
@@ -2875,7 +2939,8 @@ function App() {
                           <button
                             className="clip-title"
                             draggable={!busy}
-                            aria-label={`Перетащить клип ${clip.name}`}
+                            aria-label={`Выбрать или перетащить клип ${clip.name}`}
+                            aria-pressed={previewIndex === index}
                             onDragStart={(event) => {
                               event.dataTransfer.effectAllowed = "move";
                               event.dataTransfer.setData("text/plain", clip.id);
