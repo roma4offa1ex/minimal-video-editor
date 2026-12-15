@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  clipAudioVolume,
   clipLength,
   cropRectForAspect,
   estimateExportSizeBytes,
@@ -81,10 +82,13 @@ interface ExportOptions {
 
 interface ExportClip {
   path: string;
-  inPoint: number;
-  outPoint: number;
+  sourceIn: number;
+  sourceOut: number;
+  speed: number;
   crop: CropRect | null;
   volume: number;
+  audioFadeIn: number;
+  audioFadeOut: number;
 }
 
 interface TimelineSegment {
@@ -102,7 +106,18 @@ interface TimelinePreviewSource {
 }
 
 function timelineFilmstripKey(clip: TimelineClip): string {
-  return JSON.stringify([clip.id, clip.path, clip.inPoint, clip.outPoint]);
+  return JSON.stringify([clip.id, clip.path, clip.sourceIn, clip.sourceOut]);
+}
+
+function projectNameFromPath(path: string): string {
+  return path.split(/[\\/]/).pop()?.replace(/\.frame$/i, "") || "Проект без названия";
+}
+
+function projectFilename(name: string): string {
+  const safeName =
+    name.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").replace(/[. ]+$/g, "") ||
+    "Проект без названия";
+  return `${safeName}.frame`;
 }
 
 interface PendingSeek {
@@ -114,8 +129,8 @@ interface TrimDrag {
   clipId: string;
   edge: "start" | "end";
   startX: number;
-  initialInPoint: number;
-  initialOutPoint: number;
+  initialSourceIn: number;
+  initialSourceOut: number;
   secondsPerPixel: number;
 }
 
@@ -250,6 +265,9 @@ function App() {
   const [clips, setClips] = useState<TimelineClip[]>([]);
   const [musicTrack, setMusicTrack] = useState<MusicTrack | null>(null);
   const [projectPath, setProjectPath] = useState<string | null>(null);
+  const [projectName, setProjectName] = useState("Проект без названия");
+  const [projectNameDraft, setProjectNameDraft] = useState("Проект без названия");
+  const [editingProjectName, setEditingProjectName] = useState(false);
   const [historyAvailability, setHistoryAvailability] = useState({
     canUndo: false,
     canRedo: false,
@@ -259,6 +277,7 @@ function App() {
   const [playhead, setPlayhead] = useState(0);
   const [musicSelected, setMusicSelected] = useState(false);
   const [selectedMusicSegmentId, setSelectedMusicSegmentId] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<"video" | "audio">("video");
   const [busy, setBusy] = useState(false);
   const [projectBusy, setProjectBusy] = useState(false);
   const [recoveryReady, setRecoveryReady] = useState(false);
@@ -311,7 +330,9 @@ function App() {
   const musicTrackRef = useRef(musicTrack);
   musicTrackRef.current = musicTrack;
   const recoveryRevisionRef = useRef(0);
-  const savedProjectContentRef = useRef(serializeProject([], null));
+  const savedProjectContentRef = useRef(
+    serializeProject([], null, "Проект без названия"),
+  );
   const historyRef = useRef<{ past: ProjectSnapshot[]; future: ProjectSnapshot[] }>({
     past: [],
     future: [],
@@ -341,14 +362,16 @@ function App() {
   const musicFadeMax = musicTrack
     ? Math.min(10, musicDuration)
     : 0;
-  const projectContent = useMemo(() => serializeProject(clips, musicTrack), [clips, musicTrack]);
+  const projectContent = useMemo(
+    () => serializeProject(clips, musicTrack, projectName),
+    [clips, musicTrack, projectName],
+  );
   const projectDirty = projectContent !== savedProjectContentRef.current;
   const mediaPaths = useMemo(
     () => [...new Set([...clips.map((clip) => clip.path), ...(musicTrack ? [musicTrack.path] : [])])],
     [clips, musicTrack],
   );
   const mediaPathsKey = JSON.stringify(mediaPaths);
-  const projectName = projectPath?.split(/[\\/]/).pop()?.replace(/\.frame$/i, "") || "Проект без названия";
   const timelineSegments = useMemo<TimelineSegment[]>(() => {
     let left = 0;
     let startTime = 0;
@@ -365,8 +388,8 @@ function App() {
       clips.map((clip): TimelinePreviewSource => ({
         key: timelineFilmstripKey(clip),
         path: clip.path,
-        start: clip.inPoint,
-        duration: clipLength(clip),
+        start: clip.sourceIn,
+        duration: clip.sourceOut - clip.sourceIn,
       })),
     [clips],
   );
@@ -441,6 +464,10 @@ function App() {
     workspacePanelWidths,
     workspaceWidth,
   );
+
+  useEffect(() => {
+    setInspectorTab("video");
+  }, [activeClip?.id, musicSelected]);
 
   function beginWorkspaceResize(
     event: ReactPointerEvent<HTMLDivElement>,
@@ -777,19 +804,29 @@ function App() {
       const target = event.target;
       if (
         target instanceof HTMLElement &&
-        target.closest("input, textarea, select, [contenteditable='true']")
+        target.closest("input:not([type='range']), textarea, select, [contenteditable='true']")
       ) {
         return;
       }
       if (projectBusy || busy || recoveryPending || exportDialogOpen || cropMode) return;
 
       const commandKey = event.ctrlKey || event.metaKey;
-      const key = event.key.toLowerCase();
+      const code = event.code;
+      const key = event.key.toLocaleLowerCase();
+      const matchesLetter = (latin: string, russian: string) =>
+        code === `Key${latin}` || key === russian;
       if (!commandKey && !event.altKey) {
-        if (key === "s" && !event.shiftKey && (activeClip || musicSelected)) {
+        if (
+          code === "Space" &&
+          !event.repeat &&
+          !(target instanceof HTMLElement && target.closest("button, [role='button']"))
+        ) {
+          event.preventDefault();
+          togglePlayback();
+        } else if (matchesLetter("S", "ы") && !event.shiftKey && (activeClip || musicSelected)) {
           event.preventDefault();
           splitAtPlayhead();
-        } else if (key === "delete" && (activeClip || musicSelected)) {
+        } else if (code === "Delete" && (activeClip || musicSelected)) {
           event.preventDefault();
           if (musicSelected && musicTrackRef.current) removeSelectedMusicSegment();
           else removeClip(previewIndex);
@@ -797,19 +834,19 @@ function App() {
         return;
       }
       if (!commandKey) return;
-      if (key === "s") {
+      if (matchesLetter("S", "ы")) {
         event.preventDefault();
         void saveProject();
-      } else if (key === "o") {
+      } else if (matchesLetter("O", "щ")) {
         event.preventDefault();
         void openProject();
-      } else if (key === "z" && event.shiftKey) {
+      } else if (matchesLetter("Z", "я") && event.shiftKey) {
         event.preventDefault();
         restoreHistory("redo");
-      } else if (key === "z") {
+      } else if (matchesLetter("Z", "я")) {
         event.preventDefault();
         restoreHistory("undo");
-      } else if (key === "y") {
+      } else if (matchesLetter("Y", "н")) {
         event.preventDefault();
         restoreHistory("redo");
       }
@@ -823,6 +860,7 @@ function App() {
     activeClip?.id,
     previewIndex,
     playhead,
+    playing,
     projectPath,
     projectBusy,
     busy,
@@ -901,28 +939,53 @@ function App() {
         pendingSeekRef.current = null;
       }
       const sourceTime =
-        pendingSeek?.clipId === activeClip.id ? pendingSeek.sourceTime : activeClip.inPoint;
-      video.volume = activeClip.volume;
+        pendingSeek?.clipId === activeClip.id ? pendingSeek.sourceTime : activeClip.sourceIn;
       video.currentTime = Math.min(
-        Math.max(sourceTime, activeClip.inPoint),
-        Math.max(activeClip.inPoint, activeClip.outPoint - 0.001),
+        Math.max(sourceTime, activeClip.sourceIn),
+        Math.max(activeClip.sourceIn, activeClip.sourceOut - 0.001),
+      );
+      video.playbackRate = activeClip.speed;
+      video.volume = clipAudioVolume(
+        activeClip,
+        Math.max(0, (video.currentTime - activeClip.sourceIn) / activeClip.speed),
       );
       if (pendingSeek?.clipId === activeClip.id) pendingSeekRef.current = null;
     };
     video.addEventListener("loadedmetadata", handleLoaded);
     if (video.readyState >= 1) handleLoaded();
     return () => video.removeEventListener("loadedmetadata", handleLoaded);
-  }, [activeClip?.id, activeClip?.inPoint, activeClip?.outPoint]);
+  }, [
+    activeClip?.id,
+    activeClip?.sourceIn,
+    activeClip?.sourceOut,
+  ]);
 
   useEffect(() => {
-    if (activeClip && videoRef.current) {
-      videoRef.current.volume = activeClip.volume;
+    const video = videoRef.current;
+    if (activeClip && video) {
+      video.playbackRate = activeClip.speed;
+      video.volume = clipAudioVolume(
+        activeClip,
+        Math.max(0, (video.currentTime - activeClip.sourceIn) / activeClip.speed),
+      );
     }
-  }, [activeClip?.id, activeClip?.volume]);
+  }, [
+    activeClip?.id,
+    activeClip?.sourceIn,
+    activeClip?.speed,
+    activeClip?.volume,
+    activeClip?.audioFadeIn,
+    activeClip?.audioFadeOut,
+  ]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!activeClip || !video) return;
+    video.playbackRate = activeClip.speed;
+    video.volume = clipAudioVolume(
+      activeClip,
+      Math.max(0, (video.currentTime - activeClip.sourceIn) / activeClip.speed),
+    );
     if (playing) {
       void video.play().catch(() => {
         setPlaying(false);
@@ -1019,14 +1082,17 @@ function App() {
             path,
             name,
             duration: info.duration,
-            inPoint: 0,
-            outPoint: info.duration,
+            sourceIn: 0,
+            sourceOut: info.duration,
+            speed: 1,
             width: info.width,
             height: info.height,
             frameRate: info.frameRate,
             hasAudio: info.hasAudio,
             crop: null,
             volume: 1,
+            audioFadeIn: 0,
+            audioFadeOut: 0,
           });
           added += 1;
         } catch (error) {
@@ -1107,7 +1173,7 @@ function App() {
       });
       if (!selected || Array.isArray(selected)) return;
       const info = await invoke<MediaInfo>("inspect_video", { path: selected });
-      if (clip.outPoint > info.duration + 0.05) {
+      if (clip.sourceOut > info.duration + 0.05) {
         setNotice("В выбранном видео недостаточно длительности для сохранённого фрагмента.");
         return;
       }
@@ -1229,10 +1295,13 @@ function App() {
       setMusicTrack(restored.musicTrack);
       setSelectedMusicSegmentId(restored.musicTrack?.segments[0]?.id ?? null);
       setMusicSelected(Boolean(restored.musicTrack));
+      setProjectName(
+        restored.name ?? projectNameFromPath(recoveryDraft.projectPath ?? ""),
+      );
       setPreviewIndex(0);
       setPlayhead(0);
       setProjectPath(recoveryDraft.projectPath);
-      savedProjectContentRef.current = serializeProject([], null);
+      savedProjectContentRef.current = serializeProject([], null, "Проект без названия");
       setRecoveryDraft(null);
       setRecoveryPending(false);
       syncHistoryAvailability();
@@ -1263,7 +1332,7 @@ function App() {
         path =
           (await save({
             title: "Сохранить проект",
-            defaultPath: "Проект без названия.frame",
+            defaultPath: projectFilename(projectName),
             filters: [{ name: "Проект Frame", extensions: ["frame"] }],
           })) ?? null;
       }
@@ -1271,7 +1340,7 @@ function App() {
 
       setProjectBusy(true);
       setNotice("");
-      const contents = serializeProject(clipsRef.current, musicTrackRef.current);
+      const contents = serializeProject(clipsRef.current, musicTrackRef.current, projectName);
       await invoke("save_project", { path, contents });
       savedProjectContentRef.current = contents;
       setProjectPath(path);
@@ -1314,6 +1383,7 @@ function App() {
       setNotice("");
       const contents = await invoke<string>("load_project", { path: selected });
       const loadedProject = parseProjectDocument(contents);
+      const loadedName = loadedProject.name ?? projectNameFromPath(selected);
       videoRef.current?.pause();
       setPlaying(false);
       setCropModeClipId(null);
@@ -1326,12 +1396,17 @@ function App() {
       musicTrackRef.current = loadedProject.musicTrack;
       setClips(loadedProject.clips);
       setMusicTrack(loadedProject.musicTrack);
+      setProjectName(loadedName);
       setSelectedMusicSegmentId(loadedProject.musicTrack?.segments[0]?.id ?? null);
       setMusicSelected(Boolean(loadedProject.musicTrack));
       setPreviewIndex(0);
       setPlayhead(0);
       syncHistoryAvailability();
-      savedProjectContentRef.current = serializeProject(loadedProject.clips, loadedProject.musicTrack);
+      savedProjectContentRef.current = serializeProject(
+        loadedProject.clips,
+        loadedProject.musicTrack,
+        loadedName,
+      );
       setProjectPath(selected);
       recoveryRevisionRef.current += 1;
       try {
@@ -1349,51 +1424,122 @@ function App() {
     }
   }
 
+  function beginProjectRename() {
+    setProjectNameDraft(projectName);
+    setEditingProjectName(true);
+  }
+
+  function finishProjectRename() {
+    const nextName = projectNameDraft.trim();
+    if (!nextName) {
+      setProjectNameDraft(projectName);
+      setEditingProjectName(false);
+      setErrorNotice("Название проекта не может быть пустым.");
+      return;
+    }
+    setProjectName(nextName);
+    setEditingProjectName(false);
+    setNotice("");
+  }
+
   function updateClip(
     id: string,
-    change: Partial<Pick<TimelineClip, "inPoint" | "outPoint" | "crop" | "volume">>,
+    change: Partial<
+      Pick<
+        TimelineClip,
+        | "sourceIn"
+        | "sourceOut"
+        | "speed"
+        | "crop"
+        | "volume"
+        | "audioFadeIn"
+        | "audioFadeOut"
+      >
+    >,
   ) {
     const currentClips = clipsRef.current;
     const clipIndex = currentClips.findIndex((clip) => clip.id === id);
     if (clipIndex < 0) return;
     const currentClip = currentClips[clipIndex];
     const updatedClip = { ...currentClip, ...change };
+    const updatedLength = clipLength(updatedClip);
+    updatedClip.audioFadeIn = Math.min(updatedClip.audioFadeIn, updatedLength);
+    updatedClip.audioFadeOut = Math.min(updatedClip.audioFadeOut, updatedLength);
 
     if (activeClip?.id === id) {
       const video = videoRef.current;
       video?.pause();
       setPlaying(false);
       const currentTime =
-        video && Number.isFinite(video.currentTime) ? video.currentTime : updatedClip.inPoint;
+        video && Number.isFinite(video.currentTime) ? video.currentTime : updatedClip.sourceIn;
       const sourceTime = Math.min(
-        Math.max(currentTime, updatedClip.inPoint),
-        Math.max(updatedClip.inPoint, updatedClip.outPoint - 0.001),
+        Math.max(currentTime, updatedClip.sourceIn),
+        Math.max(updatedClip.sourceIn, updatedClip.sourceOut - 0.001),
       );
       pendingSeekRef.current = { clipId: id, sourceTime };
       const targetPlayhead =
         currentClips.slice(0, clipIndex).reduce((total, item) => total + clipLength(item), 0) +
-        sourceTime -
-        updatedClip.inPoint;
+        (sourceTime - updatedClip.sourceIn) / updatedClip.speed;
       pendingPlayheadRef.current = targetPlayhead;
       setPlayhead(targetPlayhead);
+      if (video) {
+        video.playbackRate = updatedClip.speed;
+        video.volume = clipAudioVolume(
+          updatedClip,
+          (sourceTime - updatedClip.sourceIn) / updatedClip.speed,
+        );
+      }
     }
 
     commitClips((current) =>
-      current.map((clip) => (clip.id === id ? { ...clip, ...change } : clip)),
+      current.map((clip) => (clip.id === id ? updatedClip : clip)),
     );
   }
 
   function updateClipVolume(id: string, volume: number) {
     const boundedVolume = Math.min(1, Math.max(0, volume));
-    if (clipsRef.current.find((clip) => clip.id === id)?.volume === boundedVolume) return;
+    const currentClip = clipsRef.current.find((clip) => clip.id === id);
+    if (!currentClip || currentClip.volume === boundedVolume) return;
     if (activeClip?.id === id && videoRef.current) {
-      videoRef.current.volume = boundedVolume;
+      videoRef.current.volume = clipAudioVolume(
+        { ...currentClip, volume: boundedVolume },
+        Math.max(0, (videoRef.current.currentTime - currentClip.sourceIn) / currentClip.speed),
+      );
     }
     commitClips((current) =>
       current.map((clip) => (clip.id === id ? { ...clip, volume: boundedVolume } : clip)),
     );
   }
 
+  function updateClipAudioFade(
+    id: string,
+    change: Partial<Pick<TimelineClip, "audioFadeIn" | "audioFadeOut">>,
+  ) {
+    const currentClip = clipsRef.current.find((clip) => clip.id === id);
+    if (!currentClip) return;
+    const duration = clipLength(currentClip);
+    const updatedClip = {
+      ...currentClip,
+      ...change,
+      audioFadeIn: Math.min(change.audioFadeIn ?? currentClip.audioFadeIn, duration),
+      audioFadeOut: Math.min(change.audioFadeOut ?? currentClip.audioFadeOut, duration),
+    };
+    if (
+      updatedClip.audioFadeIn === currentClip.audioFadeIn &&
+      updatedClip.audioFadeOut === currentClip.audioFadeOut
+    ) {
+      return;
+    }
+    if (activeClip?.id === id && videoRef.current) {
+      videoRef.current.volume = clipAudioVolume(
+        updatedClip,
+        Math.max(0, (videoRef.current.currentTime - currentClip.sourceIn) / currentClip.speed),
+      );
+    }
+    commitClips((current) =>
+      current.map((clip) => (clip.id === id ? updatedClip : clip)),
+    );
+  }
   function updateMusicTrack(change: Partial<Pick<MusicTrack, "volume" | "fadeIn" | "fadeOut">>) {
     const current = musicTrackRef.current;
     if (!current) return;
@@ -1532,8 +1678,8 @@ function App() {
       clipId: clip.id,
       edge,
       startX: event.clientX,
-      initialInPoint: clip.inPoint,
-      initialOutPoint: clip.outPoint,
+      initialSourceIn: clip.sourceIn,
+      initialSourceOut: clip.sourceOut,
       secondsPerPixel: clipLength(clip) / width,
     };
     beginEditTransaction();
@@ -1546,19 +1692,19 @@ function App() {
     const clip = clips.find((item) => item.id === drag.clipId);
     if (!clip) return;
 
-    const delta = (event.clientX - drag.startX) * drag.secondsPerPixel;
+    const delta = (event.clientX - drag.startX) * drag.secondsPerPixel * clip.speed;
     if (drag.edge === "start") {
       updateClip(drag.clipId, {
-        inPoint: Math.min(
-          drag.initialOutPoint - 0.1,
-          Math.max(0, drag.initialInPoint + delta),
+        sourceIn: Math.min(
+          drag.initialSourceOut - 0.1 * clip.speed,
+          Math.max(0, drag.initialSourceIn + delta),
         ),
       });
     } else {
       updateClip(drag.clipId, {
-        outPoint: Math.max(
-          drag.initialInPoint + 0.1,
-          Math.min(clip.duration, drag.initialOutPoint + delta),
+        sourceOut: Math.max(
+          drag.initialSourceIn + 0.1 * clip.speed,
+          Math.min(clip.duration, drag.initialSourceOut + delta),
         ),
       });
     }
@@ -1738,7 +1884,7 @@ function App() {
 
     video.pause();
     setPlaying(false);
-    return Math.round(video.currentTime * 10) / 10;
+    return video.currentTime;
   }
 
   function trimAtPlayhead(edge: "start" | "end") {
@@ -1746,8 +1892,8 @@ function App() {
     const position = getEditPosition();
     if (position === null) return;
     if (
-      position <= activeClip.inPoint + 0.1 ||
-      position >= activeClip.outPoint - 0.1
+      position <= activeClip.sourceIn + 0.1 * activeClip.speed ||
+      position >= activeClip.sourceOut - 0.1 * activeClip.speed
     ) {
       setNotice(
         `Переместите предпросмотр внутрь текущего фрагмента, чтобы задать ${edge === "start" ? "начало" : "конец"}.`,
@@ -1755,7 +1901,7 @@ function App() {
       return;
     }
 
-    updateClip(activeClip.id, edge === "start" ? { inPoint: position } : { outPoint: position });
+    updateClip(activeClip.id, edge === "start" ? { sourceIn: position } : { sourceOut: position });
     setNotice(
       `${edge === "start" ? "Удалён фрагмент слева" : "Удалён фрагмент справа"}. Новая граница: ${formatTime(position)}.`,
     );
@@ -1766,6 +1912,10 @@ function App() {
       splitMusicAtPlayhead();
       return;
     }
+    splitVideoAtPlayhead();
+  }
+
+  function splitVideoAtPlayhead() {
     if (!activeClip) return;
     const position = getEditPosition();
     if (position === null) return;
@@ -1782,7 +1932,8 @@ function App() {
     const elapsedBeforeClip = clipsRef.current
       .slice(0, previewIndex)
       .reduce((total, clip) => total + clipLength(clip), 0);
-    const timelinePosition = elapsedBeforeClip + position - activeClip.inPoint;
+    const timelinePosition =
+      elapsedBeforeClip + (position - activeClip.sourceIn) / activeClip.speed;
     pendingSeekRef.current = { clipId: activeClip.id, sourceTime: position };
     pendingPlayheadRef.current = timelinePosition;
     setPlayhead(timelinePosition);
@@ -1863,10 +2014,13 @@ function App() {
       const result = await invoke<ExportResult>("export_video", {
         clips: clips.map<ExportClip>((clip) => ({
           path: clip.path,
-          inPoint: clip.inPoint,
-          outPoint: clip.outPoint,
+          sourceIn: clip.sourceIn,
+          sourceOut: clip.sourceOut,
+          speed: clip.speed,
           crop: clip.crop,
           volume: clip.volume,
+          audioFadeIn: clip.audioFadeIn,
+          audioFadeOut: clip.audioFadeOut,
         })),
         music: musicTrack
           ? {
@@ -1926,9 +2080,14 @@ function App() {
       setPlaying(false);
       return;
     }
-    if (video.currentTime < activeClip.inPoint || video.currentTime >= activeClip.outPoint) {
-      video.currentTime = activeClip.inPoint;
+    video.playbackRate = activeClip.speed;
+    if (video.currentTime < activeClip.sourceIn || video.currentTime >= activeClip.sourceOut) {
+      video.currentTime = activeClip.sourceIn;
     }
+    video.volume = clipAudioVolume(
+      activeClip,
+      Math.max(0, (video.currentTime - activeClip.sourceIn) / activeClip.speed),
+    );
     advancedClipId.current = null;
     setPlaying(true);
   }
@@ -1940,7 +2099,9 @@ function App() {
       setPreviewIndex((current) => current + 1);
     } else {
       setPlaying(false);
-      if (videoRef.current && activeClip) videoRef.current.currentTime = activeClip.inPoint;
+      if (videoRef.current && activeClip) {
+        videoRef.current.currentTime = activeClip.sourceIn;
+      }
     }
   }
 
@@ -1980,9 +2141,38 @@ function App() {
           </div>
           <span>frame</span>
           <span className="brand-divider" />
-          <span className="project-name" title={projectPath ?? projectName}>
-            {projectName}{projectDirty ? " •" : ""}
-          </span>
+          {editingProjectName ? (
+            <input
+              className="project-name-input"
+              type="text"
+              aria-label="Название проекта"
+              value={projectNameDraft}
+              maxLength={80}
+              autoFocus
+              onChange={(event) => setProjectNameDraft(event.currentTarget.value)}
+              onBlur={finishProjectRename}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  finishProjectRename();
+                } else if (event.key === "Escape") {
+                  setProjectNameDraft(projectName);
+                  setEditingProjectName(false);
+                }
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              className="project-name"
+              title={`Переименовать проект · ${projectPath ?? projectName}`}
+              aria-label={`Переименовать проект: ${projectName}`}
+              disabled={projectBusy || busy || recoveryPending}
+              onClick={beginProjectRename}
+            >
+              {projectName}{projectDirty ? " •" : ""}
+            </button>
+          )}
         </div>
         <div className="topbar-actions">
           <span className="status-dot" />
@@ -2209,11 +2399,22 @@ function App() {
                     const elapsedBeforeClip = clips
                       .slice(0, previewIndex)
                       .reduce((total, clip) => total + clipLength(clip), 0);
+                    const clipTimelinePosition = Math.max(
+                      0,
+                      (event.currentTarget.currentTime - activeClip.sourceIn) / activeClip.speed,
+                    );
+                    event.currentTarget.volume = clipAudioVolume(
+                      activeClip,
+                      clipTimelinePosition,
+                    );
                     setPlayhead(
                       elapsedBeforeClip +
-                        Math.max(0, event.currentTarget.currentTime - activeClip.inPoint),
+                        clipTimelinePosition,
                     );
-                    if (event.currentTarget.currentTime >= activeClip.outPoint - 0.04) {
+                    if (
+                      event.currentTarget.currentTime >=
+                      activeClip.sourceOut - 0.04 * activeClip.speed
+                    ) {
                       event.currentTarget.pause();
                       advancePreview();
                     }
@@ -2297,6 +2498,7 @@ function App() {
                 className="play-overlay"
                 onClick={togglePlayback}
                 aria-label={playing ? "Приостановить предпросмотр" : "Воспроизвести предпросмотр"}
+                title={playing ? "Пауза (Space)" : "Воспроизвести (Space)"}
                 disabled={cropMode || projectBusy}
               >
                 {playing ? "Ⅱ" : "▶"}
@@ -2309,6 +2511,7 @@ function App() {
               onClick={togglePlayback}
               disabled={!activeClip || missingMediaPaths.has(activeClip.path) || cropMode || projectBusy}
               aria-label={playing ? "Пауза" : "Воспроизвести"}
+              title={playing ? "Пауза (Space)" : "Воспроизвести (Space)"}
             >
               {playing ? "Ⅱ" : "▶"}
             </button>
@@ -2369,6 +2572,28 @@ function App() {
               </h2>
             </div>
           </div>
+          {activeClip && !musicSelected && !cropMode && (
+            <div className="inspector-tabs" role="tablist" aria-label="Настройки видеоклипа">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === "video"}
+                className={inspectorTab === "video" ? "is-active" : ""}
+                onClick={() => setInspectorTab("video")}
+              >
+                Видео
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === "audio"}
+                className={inspectorTab === "audio" ? "is-active" : ""}
+                onClick={() => setInspectorTab("audio")}
+              >
+                Аудио
+              </button>
+            </div>
+          )}
           {musicSelected && musicTrack && selectedMusicSegment ? (
             <>
               <section className="inspector-section">
@@ -2529,14 +2754,6 @@ function App() {
                   />
                 </label>
               </section>
-              <button
-                type="button"
-                className="inspector-action music-remove"
-                onClick={removeMusic}
-                disabled={busy || projectBusy || recoveryPending}
-              >
-                Удалить музыкальную дорожку
-              </button>
             </>
           ) : activeClip && cropMode && cropDraft ? (
             <section className="inspector-section crop-controls">
@@ -2582,140 +2799,249 @@ function App() {
             </section>
           ) : activeClip ? (
             <>
-              <section className="inspector-section">
-                <h3>Исходный файл</h3>
-                <dl className="inspector-properties">
-                  <div>
-                    <dt>Название</dt>
-                    <dd title={activeClip.name}>{activeClip.name}</dd>
-                  </div>
-                  <div>
-                    <dt>Длительность</dt>
-                    <dd className="font-mono">{formatTime(activeClip.duration)}</dd>
-                  </div>
-                  <div>
-                    <dt>Разрешение</dt>
-                    <dd className="font-mono">{activeClip.width} × {activeClip.height}</dd>
-                  </div>
-                  <div>
-                    <dt>Фрагмент</dt>
-                    <dd className="font-mono">{formatTime(clipLength(activeClip))}</dd>
-                  </div>
-                </dl>
-              </section>
-              <section className="inspector-section">
-                <h3>Кадрирование</h3>
-                <p className="inspector-help">
-                  {activeClip.crop ? "Кадр изменён." : "Показывается весь кадр."}
-                </p>
-                <button
-                  type="button"
-                  className="inspector-action"
-                  onClick={startCrop}
-                  disabled={busy || projectBusy}
-                >
-                  Изменить кадр
-                </button>
-              </section>
-              <section className="inspector-section">
-                <h3>Звук клипа</h3>
-                {activeClip.hasAudio ? (
-                  <>
-                    <label className="volume-control">
-                      <span>Громкость</span>
+              {inspectorTab === "video" ? (
+                <>
+                  <section className="inspector-section">
+                    <h3>Исходный файл</h3>
+                    <dl className="inspector-properties">
+                      <div>
+                        <dt>Название</dt>
+                        <dd title={activeClip.name}>{activeClip.name}</dd>
+                      </div>
+                      <div>
+                        <dt>Длительность</dt>
+                        <dd className="font-mono">{formatTime(activeClip.duration)}</dd>
+                      </div>
+                      <div>
+                        <dt>Разрешение</dt>
+                        <dd className="font-mono">{activeClip.width} × {activeClip.height}</dd>
+                      </div>
+                      <div>
+                        <dt>Фрагмент</dt>
+                        <dd className="font-mono">{formatTime(clipLength(activeClip))}</dd>
+                      </div>
+                    </dl>
+                  </section>
+                  <section className="inspector-section">
+                    <h3>Обрезка</h3>
+                    <div className="inspector-trim-fields">
+                      <label>
+                        Начало
+                        <span className="trim-input-wrap">
+                          <input
+                            type="number"
+                            className="font-mono"
+                            min="0"
+                            max={Math.max(0, activeClip.sourceOut - 0.1)}
+                            step="0.1"
+                            value={activeClip.sourceIn.toFixed(1)}
+                            aria-label={`Начало фрагмента в секундах для клипа ${activeClip.name}`}
+                            disabled={busy || projectBusy}
+                            onChange={(event) =>
+                              updateClip(activeClip.id, { sourceIn: Number(event.target.value) })
+                            }
+                          />
+                          <span className="trim-unit">с</span>
+                        </span>
+                      </label>
+                      <label>
+                        Конец
+                        <span className="trim-input-wrap">
+                          <input
+                            type="number"
+                            className="font-mono"
+                            min={activeClip.sourceIn + 0.1}
+                            max={activeClip.duration}
+                            step="0.1"
+                            value={activeClip.sourceOut.toFixed(1)}
+                            aria-label={`Конец фрагмента в секундах для клипа ${activeClip.name}`}
+                            disabled={busy || projectBusy}
+                            onChange={(event) =>
+                              updateClip(activeClip.id, { sourceOut: Number(event.target.value) })
+                            }
+                          />
+                          <span className="trim-unit">с</span>
+                        </span>
+                      </label>
+                    </div>
+                  </section>
+                  <section className="inspector-section speed-controls">
+                    <h3>Скорость</h3>
+                    <label className="speed-control">
                       <input
                         type="range"
-                        min="0"
-                        max="100"
-                        step="1"
-                        value={Math.round(activeClip.volume * 100)}
-                        aria-label={`Громкость клипа ${activeClip.name}`}
+                        min="0.25"
+                        max="2"
+                        step="0.05"
+                        value={activeClip.speed}
+                        aria-label={`Скорость клипа ${activeClip.name}`}
                         disabled={busy || projectBusy}
-                        style={{
-                          background: `linear-gradient(90deg, #7a7d91 ${activeClip.volume * 100}%, #3b3b42 ${activeClip.volume * 100}%) center / 100% 4px no-repeat`,
-                        }}
                         onPointerDown={beginEditTransaction}
                         onPointerUp={finishEditTransaction}
                         onPointerCancel={finishEditTransaction}
                         onBlur={finishEditTransaction}
                         onChange={(event) =>
-                          updateClipVolume(activeClip.id, Number(event.currentTarget.value) / 100)
+                          updateClip(activeClip.id, { speed: Number(event.currentTarget.value) })
                         }
                       />
-                      <output className="font-mono">{Math.round(activeClip.volume * 100)}%</output>
+                      <output className="font-mono">{activeClip.speed.toFixed(2).replace(/0$/, "")}×</output>
                     </label>
+                    <div className="speed-presets" aria-label="Быстрые настройки скорости">
+                      {[0.5, 1, 1.5, 2].map((speed) => (
+                        <button
+                          key={speed}
+                          type="button"
+                          aria-pressed={Math.abs(activeClip.speed - speed) < 0.001}
+                          className={Math.abs(activeClip.speed - speed) < 0.001 ? "is-selected" : ""}
+                          disabled={busy || projectBusy}
+                          onClick={() => updateClip(activeClip.id, { speed })}
+                        >
+                          {speed}×
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                  <section className="inspector-section">
+                    <h3>Кадрирование</h3>
+                    <p className="inspector-help">
+                      {activeClip.crop ? "Кадр изменён." : "Показывается весь кадр."}
+                    </p>
                     <button
                       type="button"
                       className="inspector-action"
+                      onClick={startCrop}
                       disabled={busy || projectBusy}
-                      onClick={() =>
-                        updateClipVolume(activeClip.id, activeClip.volume === 0 ? 1 : 0)
-                      }
                     >
-                      {activeClip.volume === 0 ? "Восстановить звук" : "Выключить звук"}
+                      Изменить кадр
                     </button>
-                  </>
-                ) : (
-                  <p className="inspector-help">В исходном видео нет звуковой дорожки.</p>
-                )}
-              </section>
-              <section className="inspector-section">
-                <h3>Обрезка</h3>
-                <div className="inspector-trim-fields">
-                  <label>
-                    Начало
-                    <span className="trim-input-wrap">
-                      <input
-                        type="number"
-                        className="font-mono"
-                        min="0"
-                        max={Math.max(0, activeClip.outPoint - 0.1)}
-                        step="0.1"
-                        value={activeClip.inPoint.toFixed(1)}
-                        aria-label={`Начало фрагмента в секундах для клипа ${activeClip.name}`}
+                  </section>
+                </>
+              ) : (
+                <section className="inspector-section clip-audio-controls">
+                  <h3>Звук клипа</h3>
+                  {activeClip.hasAudio ? (
+                    <>
+                      <label className="volume-control">
+                        <span>Громкость</span>
+                        <input
+                          type="range"
+                          min="0"
+                          max="100"
+                          step="1"
+                          value={Math.round(activeClip.volume * 100)}
+                          aria-label={`Громкость клипа ${activeClip.name}`}
+                          disabled={busy || projectBusy}
+                          style={{
+                            background: `linear-gradient(90deg, #7a7d91 ${activeClip.volume * 100}%, #3b3b42 ${activeClip.volume * 100}%) center / 100% 4px no-repeat`,
+                          }}
+                          onPointerDown={beginEditTransaction}
+                          onPointerUp={finishEditTransaction}
+                          onPointerCancel={finishEditTransaction}
+                          onBlur={finishEditTransaction}
+                          onChange={(event) =>
+                            updateClipVolume(activeClip.id, Number(event.currentTarget.value) / 100)
+                          }
+                        />
+                        <output className="font-mono">{Math.round(activeClip.volume * 100)}%</output>
+                      </label>
+                      <button
+                        type="button"
+                        className="inspector-action"
                         disabled={busy || projectBusy}
-                        onChange={(event) =>
-                          updateClip(activeClip.id, { inPoint: Number(event.target.value) })
+                        onClick={() =>
+                          updateClipVolume(activeClip.id, activeClip.volume === 0 ? 1 : 0)
                         }
-                      />
-                      <span className="trim-unit">с</span>
-                    </span>
-                  </label>
-                  <label>
-                    Конец
-                    <span className="trim-input-wrap">
-                      <input
-                        type="number"
-                        className="font-mono"
-                        min={activeClip.inPoint + 0.1}
-                        max={activeClip.duration}
-                        step="0.1"
-                        value={activeClip.outPoint.toFixed(1)}
-                        aria-label={`Конец фрагмента в секундах для клипа ${activeClip.name}`}
-                        disabled={busy || projectBusy}
-                        onChange={(event) =>
-                          updateClip(activeClip.id, { outPoint: Number(event.target.value) })
-                        }
-                      />
-                      <span className="trim-unit">с</span>
-                    </span>
-                  </label>
-                </div>
-              </section>
+                      >
+                        {activeClip.volume === 0 ? "Восстановить звук" : "Выключить звук"}
+                      </button>
+                      <div className="music-fade-controls clip-fade-controls">
+                        <h3>Появление и затухание</h3>
+                        {([
+                          ["audioFadeIn", "Появление"],
+                          ["audioFadeOut", "Затухание"],
+                        ] as const).map(([field, label]) => {
+                          const value = activeClip[field];
+                          const max = Math.min(10, clipLength(activeClip));
+                          return (
+                            <label className="music-fade-control" key={field}>
+                              <span>
+                                <span>{label}</span>
+                                <output className="font-mono">{value.toFixed(1)} с</output>
+                              </span>
+                              <input
+                                type="range"
+                                min="0"
+                                max={max}
+                                step="0.1"
+                                value={value}
+                                aria-label={`${label} звука клипа ${activeClip.name}`}
+                                disabled={busy || projectBusy}
+                                style={{
+                                  background: `linear-gradient(90deg, #7a7d91 ${(value / max) * 100}%, #3b3b42 ${(value / max) * 100}%) center / 100% 4px no-repeat`,
+                                }}
+                                onPointerDown={beginEditTransaction}
+                                onPointerUp={finishEditTransaction}
+                                onPointerCancel={finishEditTransaction}
+                                onBlur={finishEditTransaction}
+                                onChange={(event) =>
+                                  updateClipAudioFade(activeClip.id, {
+                                    [field]: Number(event.currentTarget.value),
+                                  })
+                                }
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="inspector-help">В исходном видео нет звуковой дорожки.</p>
+                  )}
+                </section>
+              )}
             </>
           ) : (
             <div className="inspector-project">
               <div>
                 <span>Название</span>
-                <strong>Проект без названия</strong>
+                <strong>{projectName}</strong>
+              </div>
+              <div>
+                <span>Разрешение</span>
+                <strong className="font-mono">
+                  {clips[0] ? `${clips[0].width} × ${clips[0].height}` : "1920 × 1080"}
+                </strong>
+              </div>
+              <div>
+                <span>Длительность</span>
+                <strong className="font-mono">{formatTime(totalDuration)}</strong>
               </div>
               <div>
                 <span>Медиафайлов</span>
-                <strong className="font-mono">{clips.length}</strong>
+                <strong className="font-mono">{clips.length + (musicTrack ? 1 : 0)}</strong>
               </div>
-              <p>Исходные видео остаются на этом устройстве.</p>
+              <p>Выберите клип на таймлайне, чтобы настроить его.</p>
             </div>
           )}
+          {musicSelected && musicTrack ? (
+            <button
+              type="button"
+              className="inspector-delete-footer"
+              onClick={removeMusic}
+              disabled={busy || projectBusy || recoveryPending}
+            >
+              Удалить музыкальную дорожку
+            </button>
+          ) : activeClip ? (
+            <button
+              type="button"
+              className="inspector-delete-footer"
+              onClick={() => removeClip(previewIndex)}
+              disabled={busy || projectBusy || recoveryPending}
+            >
+              Удалить фрагмент
+            </button>
+          ) : null}
         </aside>
       </section>
 
@@ -2799,22 +3125,33 @@ function App() {
               <span className="toolbar-divider" aria-hidden="true" />
               <button
                 className="timeline-tool-button split-tool"
-                title={`Разделить ${musicSelected ? "аудио" : "видео"} по текущему кадру (S)`}
-                onClick={splitAtPlayhead}
-                disabled={
-                  (musicSelected ? !musicTrack : !activeClip) || busy || projectBusy || cropMode
-                }
+                title="Разделить выбранный клип по плейхеду (S)"
+                onClick={splitVideoAtPlayhead}
+                disabled={!activeClip || musicSelected || busy || projectBusy || cropMode}
               >
                 <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
                   <circle cx="5" cy="5" r="2" />
                   <circle cx="5" cy="15" r="2" />
                   <path d="m7 6.5 9 8.5M7 13.5 16 5" />
                 </svg>
-                Разделить {musicSelected ? "аудио" : "видео"}
+                Разделить
+              </button>
+              <button
+                className="timeline-tool-button split-audio-tool"
+                title="Разделить музыкальный фрагмент по плейхеду"
+                onClick={splitMusicAtPlayhead}
+                disabled={!musicTrack || busy || projectBusy || cropMode}
+              >
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <circle cx="5" cy="5" r="2" />
+                  <circle cx="5" cy="15" r="2" />
+                  <path d="m7 6.5 9 8.5M7 13.5 16 5" />
+                </svg>
+                Разделить аудио
               </button>
               <button
                 className="timeline-tool-button"
-                title="Оставить часть клипа справа от текущего кадра"
+                title="Удалить часть клипа слева от плейхеда"
                 onClick={() => trimAtPlayhead("start")}
                 disabled={!activeClip || busy || projectBusy || cropMode}
               >
@@ -2825,7 +3162,7 @@ function App() {
               </button>
               <button
                 className="timeline-tool-button"
-                title="Оставить часть клипа слева от текущего кадра"
+                title="Удалить часть клипа справа от плейхеда"
                 onClick={() => trimAtPlayhead("end")}
                 disabled={!activeClip || busy || projectBusy || cropMode}
               >
@@ -2836,7 +3173,7 @@ function App() {
               </button>
               <button
                 className="timeline-tool-button delete-tool"
-                title={musicSelected ? "Удалить выбранный аудиофрагмент (Delete)" : "Удалить выбранный клип целиком (Delete)"}
+                title={musicSelected ? "Удалить выбранный аудиофрагмент (Delete)" : "Удалить выбранный клип (Delete)"}
                 onClick={() => {
                   if (musicSelected) removeSelectedMusicSegment();
                   else removeClip(previewIndex);

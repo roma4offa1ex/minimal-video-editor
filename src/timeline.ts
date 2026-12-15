@@ -10,14 +10,17 @@ export interface TimelineClip {
   path: string;
   name: string;
   duration: number;
-  inPoint: number;
-  outPoint: number;
+  sourceIn: number;
+  sourceOut: number;
+  speed: number;
   width: number;
   height: number;
   frameRate: number;
   hasAudio: boolean;
   crop: CropRect | null;
   volume: number;
+  audioFadeIn: number;
+  audioFadeOut: number;
 }
 
 export interface MusicTrack {
@@ -230,7 +233,20 @@ export function cropRectForAspect(
 }
 
 export function clipLength(clip: TimelineClip): number {
-  return clip.outPoint - clip.inPoint;
+  return (clip.sourceOut - clip.sourceIn) / clip.speed;
+}
+
+export function clipAudioVolume(clip: TimelineClip, timelinePosition: number): number {
+  const duration = clipLength(clip);
+  if (!Number.isFinite(timelinePosition) || timelinePosition < 0 || timelinePosition >= duration) {
+    return 0;
+  }
+  let fade = 1;
+  if (clip.audioFadeIn > 0) fade *= Math.min(1, timelinePosition / clip.audioFadeIn);
+  if (clip.audioFadeOut > 0 && timelinePosition > duration - clip.audioFadeOut) {
+    fade *= Math.min(1, (duration - timelinePosition) / clip.audioFadeOut);
+  }
+  return clip.volume * Math.max(0, fade);
 }
 
 export function splitClipAt(
@@ -238,18 +254,31 @@ export function splitClipAt(
   position: number,
   secondId: string,
 ): [TimelineClip, TimelineClip] | null {
+  const leftDuration = (position - clip.sourceIn) / clip.speed;
+  const rightDuration = (clip.sourceOut - position) / clip.speed;
   if (
     !Number.isFinite(position) ||
-    position <= clip.inPoint + 0.1 ||
-    position >= clip.outPoint - 0.1 ||
+    leftDuration <= 0.100000001 ||
+    rightDuration <= 0.100000001 ||
     secondId === clip.id
   ) {
     return null;
   }
 
   return [
-    { ...clip, outPoint: position },
-    { ...clip, id: secondId, inPoint: position },
+    {
+      ...clip,
+      sourceOut: position,
+      audioFadeIn: Math.min(clip.audioFadeIn, leftDuration),
+      audioFadeOut: 0,
+    },
+    {
+      ...clip,
+      id: secondId,
+      sourceIn: position,
+      audioFadeIn: 0,
+      audioFadeOut: Math.min(clip.audioFadeOut, rightDuration),
+    },
   ];
 }
 
@@ -279,7 +308,8 @@ export function locateTimelinePosition(
     if (timelineTime < elapsed + length || clipIndex === clips.length - 1) {
       return {
         clipIndex,
-        sourceTime: clip.inPoint + Math.min(Math.max(0, timelineTime - elapsed), length),
+        sourceTime:
+          clip.sourceIn + Math.min(Math.max(0, timelineTime - elapsed), length) * clip.speed,
         timelineTime,
       };
     }
@@ -294,19 +324,33 @@ export function validateTimeline(clips: TimelineClip[]): string | null {
 
   for (const clip of clips) {
     if (
-      !Number.isFinite(clip.inPoint) ||
-      !Number.isFinite(clip.outPoint) ||
-      clip.inPoint < 0 ||
-      clip.outPoint <= clip.inPoint ||
-      clip.outPoint > clip.duration + 0.05
+      !Number.isFinite(clip.sourceIn) ||
+      !Number.isFinite(clip.sourceOut) ||
+      clip.sourceIn < 0 ||
+      clip.sourceOut <= clip.sourceIn ||
+      clip.sourceOut > clip.duration + 0.05
     ) {
       return `Проверьте границы фрагмента «${clip.name}».`;
+    }
+    if (!Number.isFinite(clip.speed) || clip.speed < 0.25 || clip.speed > 2) {
+      return `Проверьте скорость клипа «${clip.name}».`;
     }
     if (clip.crop && !isValidCropRect(clip.crop)) {
       return `Проверьте область кадрирования клипа «${clip.name}».`;
     }
     if (!Number.isFinite(clip.volume) || clip.volume < 0 || clip.volume > 1) {
       return `Проверьте громкость клипа «${clip.name}».`;
+    }
+    const duration = clipLength(clip);
+    if (
+      !Number.isFinite(clip.audioFadeIn) ||
+      !Number.isFinite(clip.audioFadeOut) ||
+      clip.audioFadeIn < 0 ||
+      clip.audioFadeOut < 0 ||
+      clip.audioFadeIn > duration ||
+      clip.audioFadeOut > duration
+    ) {
+      return `Проверьте появление и затухание звука клипа «${clip.name}».`;
     }
     if (!Number.isFinite(clip.frameRate) || clip.frameRate < 1 || clip.frameRate > 240) {
       return `Проверьте частоту кадров клипа «${clip.name}».`;

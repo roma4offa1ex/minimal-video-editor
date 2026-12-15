@@ -23,12 +23,18 @@ struct AppState {
 #[serde(rename_all = "camelCase")]
 struct ExportClip {
     path: String,
-    in_point: f64,
-    out_point: f64,
+    source_in: f64,
+    source_out: f64,
+    #[serde(default = "default_speed")]
+    speed: f64,
     #[serde(default)]
     crop: Option<CropRect>,
     #[serde(default = "default_volume")]
     volume: f64,
+    #[serde(default)]
+    audio_fade_in: f64,
+    #[serde(default)]
+    audio_fade_out: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +63,10 @@ struct RecoveryDraft {
 }
 
 fn default_volume() -> f64 {
+    1.0
+}
+
+fn default_speed() -> f64 {
     1.0
 }
 
@@ -597,13 +607,16 @@ fn clear_recovery(app: AppHandle) -> Result<(), String> {
 }
 
 fn clip_duration(clip: &ExportClip) -> Result<f64, String> {
-    let duration = clip.out_point - clip.in_point;
-    if !clip.in_point.is_finite()
-        || !clip.out_point.is_finite()
-        || clip.in_point < 0.0
-        || duration <= 0.0
+    let source_duration = clip.source_out - clip.source_in;
+    if !clip.source_in.is_finite()
+        || !clip.source_out.is_finite()
+        || clip.source_in < 0.0
+        || source_duration <= 0.0
     {
         return Err("У каждого клипа должны быть указаны корректные начало и конец.".to_owned());
+    }
+    if !clip.speed.is_finite() || !(0.25..=2.0).contains(&clip.speed) {
+        return Err("Скорость клипа должна быть от 0,25× до 2×.".to_owned());
     }
     if clip.crop.is_some_and(|crop| !crop.is_valid()) {
         return Err("Укажите корректную область кадрирования видео.".to_owned());
@@ -611,7 +624,32 @@ fn clip_duration(clip: &ExportClip) -> Result<f64, String> {
     if !clip.volume.is_finite() || !(0.0..=1.0).contains(&clip.volume) {
         return Err("Укажите корректную громкость клипа.".to_owned());
     }
+    let duration = source_duration / clip.speed;
+    if !clip.audio_fade_in.is_finite()
+        || !clip.audio_fade_out.is_finite()
+        || clip.audio_fade_in < 0.0
+        || clip.audio_fade_out < 0.0
+        || clip.audio_fade_in > duration
+        || clip.audio_fade_out > duration
+    {
+        return Err("Укажите корректную длительность появления и затухания звука.".to_owned());
+    }
     Ok(duration)
+}
+
+fn atempo_filters(speed: f64) -> String {
+    let mut remaining = speed;
+    let mut filters = Vec::new();
+    while remaining < 0.5 {
+        filters.push("atempo=0.500000".to_owned());
+        remaining /= 0.5;
+    }
+    while remaining > 2.0 {
+        filters.push("atempo=2.000000".to_owned());
+        remaining /= 2.0;
+    }
+    filters.push(format!("atempo={remaining:.6}"));
+    filters.join(",")
 }
 
 fn music_play_duration(track: &ExportMusic, timeline_duration: f64) -> Result<f64, String> {
@@ -692,6 +730,7 @@ fn build_filter_graph_with_music(
 
     for (index, clip) in clips.iter().enumerate() {
         let duration = clip_duration(clip)?;
+        let source_duration = clip.source_out - clip.source_in;
         let crop_filter = clip.crop.map_or_else(String::new, |crop| {
             let width = crop.width.min(1.0 - crop.x);
             let height = crop.height.min(1.0 - crop.y);
@@ -700,15 +739,38 @@ fn build_filter_graph_with_music(
                 crop.x, crop.y
             )
         });
+        let setpts_filter = if (clip.speed - 1.0).abs() < f64::EPSILON {
+            "setpts=PTS-STARTPTS".to_owned()
+        } else {
+            format!("setpts=(PTS-STARTPTS)/{:.6}", clip.speed)
+        };
         filters.push(format!(
-            "[{index}:v:0]trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS,{crop_filter}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={frame_rate:.6},format=yuv420p[v{index}]",
-            clip.in_point, duration,
+            "[{index}:v:0]trim=start={:.6}:duration={source_duration:.6},{setpts_filter},{crop_filter}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={frame_rate:.6},format=yuv420p[v{index}]",
+            clip.source_in,
         ));
 
         if has_audio[index] {
+            let mut audio_filter = format!(
+                "atrim=start={:.6}:duration={source_duration:.6},asetpts=PTS-STARTPTS",
+                clip.source_in
+            );
+            if (clip.speed - 1.0).abs() >= f64::EPSILON {
+                audio_filter.push(',');
+                audio_filter.push_str(&atempo_filters(clip.speed));
+            }
+            audio_filter.push_str(&format!(",volume={:.6}", clip.volume));
+            if clip.audio_fade_in > 0.0 {
+                audio_filter.push_str(&format!(",afade=t=in:st=0:d={:.6}", clip.audio_fade_in));
+            }
+            if clip.audio_fade_out > 0.0 {
+                audio_filter.push_str(&format!(
+                    ",afade=t=out:st={:.6}:d={:.6}",
+                    duration - clip.audio_fade_out,
+                    clip.audio_fade_out
+                ));
+            }
             filters.push(format!(
-                "[{index}:a:0]atrim=start={:.6}:duration={:.6},asetpts=PTS-STARTPTS,volume={:.6},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]",
-                clip.in_point, duration, clip.volume
+                "[{index}:a:0]{audio_filter},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
             ));
         } else {
             filters.push(format!("aevalsrc=0|0:s=48000:d={duration:.6}[a{index}]"));
@@ -864,7 +926,7 @@ fn export_video_blocking(
     for (index, clip) in clips.iter().enumerate() {
         let duration = clip_duration(clip)?;
         let media = inspect_file(&app, &clip.path)?;
-        if clip.out_point > media.duration + 0.05 {
+        if clip.source_out > media.duration + 0.05 {
             return Err(format!(
                 "Конец фрагмента выходит за пределы длительности исходного видео."
             ));
@@ -1101,27 +1163,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clip_duration_rejects_invalid_trim_points() {
-        let clip = ExportClip {
+    fn export_clip(source_in: f64, source_out: f64) -> ExportClip {
+        ExportClip {
             path: "video.mp4".to_owned(),
-            in_point: 4.0,
-            out_point: 3.0,
+            source_in,
+            source_out,
+            speed: 1.0,
             crop: None,
             volume: 1.0,
-        };
+            audio_fade_in: 0.0,
+            audio_fade_out: 0.0,
+        }
+    }
+
+    #[test]
+    fn clip_duration_rejects_invalid_trim_points() {
+        let clip = export_clip(4.0, 3.0);
         assert!(clip_duration(&clip).is_err());
     }
 
     #[test]
     fn filter_graph_adds_silent_audio_for_video_without_audio() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 1.0,
-            out_point: 3.5,
-            crop: None,
-            volume: 1.0,
-        };
+        let clip = export_clip(1.0, 3.5);
         let graph =
             build_filter_graph(&[clip], &[false], export_options(), 30.0).expect("valid graph");
         assert!(graph.contains("aevalsrc=0|0:s=48000:d=2.500000[a0]"));
@@ -1130,18 +1193,13 @@ mod tests {
 
     #[test]
     fn filter_graph_applies_crop_before_scaling() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 0.0,
-            out_point: 2.0,
-            crop: Some(CropRect {
-                x: 0.25,
-                y: 0.0,
-                width: 0.5,
-                height: 1.0,
-            }),
-            volume: 1.0,
-        };
+        let mut clip = export_clip(0.0, 2.0);
+        clip.crop = Some(CropRect {
+            x: 0.25,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+        });
         let graph =
             build_filter_graph(&[clip], &[false], export_options(), 30.0).expect("valid graph");
         assert!(graph.contains("crop=iw*0.500000:ih*1.000000:iw*0.250000:ih*0.000000,scale="));
@@ -1149,30 +1207,20 @@ mod tests {
 
     #[test]
     fn filter_graph_rejects_invalid_crop_rectangles() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 0.0,
-            out_point: 2.0,
-            crop: Some(CropRect {
-                x: 0.4,
-                y: 0.0,
-                width: 0.7,
-                height: 1.0,
-            }),
-            volume: 1.0,
-        };
+        let mut clip = export_clip(0.0, 2.0);
+        clip.crop = Some(CropRect {
+            x: 0.4,
+            y: 0.0,
+            width: 0.7,
+            height: 1.0,
+        });
         assert!(build_filter_graph(&[clip], &[false], export_options(), 30.0).is_err());
     }
 
     #[test]
     fn filter_graph_applies_clip_volume() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 0.0,
-            out_point: 2.0,
-            crop: None,
-            volume: 0.25,
-        };
+        let mut clip = export_clip(0.0, 2.0);
+        clip.volume = 0.25;
         let graph =
             build_filter_graph(&[clip], &[true], export_options(), 30.0).expect("valid graph");
         assert!(graph.contains("volume=0.250000"));
@@ -1180,13 +1228,7 @@ mod tests {
 
     #[test]
     fn filter_graph_mixes_background_music_with_fades() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 0.0,
-            out_point: 10.0,
-            crop: None,
-            volume: 1.0,
-        };
+        let clip = export_clip(0.0, 10.0);
         let music = ExportMusic {
             path: "music.mp3".to_owned(),
             segments: vec![
@@ -1224,13 +1266,7 @@ mod tests {
 
     #[test]
     fn export_options_change_resolution_frame_rate_and_quality() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 0.0,
-            out_point: 2.0,
-            crop: None,
-            volume: 1.0,
-        };
+        let clip = export_clip(0.0, 2.0);
         let options = ExportOptions {
             resolution: ExportResolution::K4,
             frame_rate: ExportFrameRate::Fps60,
@@ -1245,13 +1281,7 @@ mod tests {
 
     #[test]
     fn source_frame_rate_uses_the_first_video_rate() {
-        let clip = ExportClip {
-            path: "video.mp4".to_owned(),
-            in_point: 0.0,
-            out_point: 2.0,
-            crop: None,
-            volume: 1.0,
-        };
+        let clip = export_clip(0.0, 2.0);
         let options = ExportOptions {
             resolution: ExportResolution::P720,
             frame_rate: ExportFrameRate::Source,
@@ -1260,6 +1290,36 @@ mod tests {
         let graph = build_filter_graph(&[clip], &[false], options, 23.976).expect("valid graph");
         assert!(graph.contains("scale=1280:720"));
         assert!(graph.contains("fps=23.976000"));
+    }
+
+    #[test]
+    fn clip_speed_shortens_timeline_and_builds_matching_audio_video_filters() {
+        let mut clip = export_clip(1.0, 3.0);
+        clip.speed = 0.25;
+        clip.audio_fade_in = 0.5;
+        clip.audio_fade_out = 0.25;
+        let duration = clip_duration(&clip).expect("valid duration");
+        let graph =
+            build_filter_graph(&[clip], &[true], export_options(), 30.0).expect("valid graph");
+
+        assert_eq!(duration, 8.0);
+        assert!(
+            graph.contains("trim=start=1.000000:duration=2.000000,setpts=(PTS-STARTPTS)/0.250000")
+        );
+        assert!(graph.contains("atempo=0.500000,atempo=0.500000"));
+        assert!(graph.contains("afade=t=in:st=0:d=0.500000"));
+        assert!(graph.contains("afade=t=out:st=7.750000:d=0.250000"));
+    }
+
+    #[test]
+    fn clip_speed_and_fades_are_validated() {
+        let mut clip = export_clip(0.0, 2.0);
+        clip.speed = 0.2;
+        assert!(clip_duration(&clip).is_err());
+
+        clip.speed = 1.0;
+        clip.audio_fade_in = 2.1;
+        assert!(clip_duration(&clip).is_err());
     }
 
     #[test]

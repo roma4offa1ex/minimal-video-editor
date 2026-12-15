@@ -7,19 +7,25 @@ import {
 } from "./timeline";
 
 export interface ProjectDocument {
-  version: 2;
+  version: 3;
+  name: string;
   clips: TimelineClip[];
   musicTrack?: MusicTrack;
 }
 
 export interface ProjectState {
+  name: string | null;
   clips: TimelineClip[];
   musicTrack: MusicTrack | null;
 }
 
-export function serializeProject(clips: TimelineClip[], musicTrack: MusicTrack | null = null): string {
+export function serializeProject(
+  clips: TimelineClip[],
+  musicTrack: MusicTrack | null = null,
+  name = "Проект без названия",
+): string {
   return JSON.stringify(
-    { version: 2, clips, ...(musicTrack ? { musicTrack } : {}) } satisfies ProjectDocument,
+    { version: 3, name, clips, ...(musicTrack ? { musicTrack } : {}) } satisfies ProjectDocument,
     null,
     2,
   );
@@ -37,68 +43,91 @@ export function parseProjectDocument(serialized: string): ProjectState {
     !document ||
     typeof document !== "object" ||
     !("version" in document) ||
-    (document.version !== 1 && document.version !== 2) ||
+    (document.version !== 1 && document.version !== 2 && document.version !== 3) ||
     !("clips" in document) ||
     !Array.isArray(document.clips)
   ) {
     throw new Error("Версия или формат файла проекта не поддерживается.");
   }
 
+  const projectName =
+    document.version === 3 && "name" in document && typeof document.name === "string"
+      ? document.name
+      : null;
+  if (document.version === 3 && (!projectName || !projectName.trim())) {
+    throw new Error("В файле проекта отсутствует название.");
+  }
+
   const clips = document.clips as unknown[];
   const ids = new Set<string>();
   for (const clip of clips) {
+    if (!clip || typeof clip !== "object") {
+      throw new Error("В файле проекта есть некорректные данные клипа.");
+    }
+    const rawClip = clip as Record<string, unknown>;
+    const sourceIn = document.version === 3 ? rawClip.sourceIn : rawClip.inPoint;
+    const sourceOut = document.version === 3 ? rawClip.sourceOut : rawClip.outPoint;
+    const speed = rawClip.speed ?? 1;
+    const audioFadeIn = rawClip.audioFadeIn ?? 0;
+    const audioFadeOut = rawClip.audioFadeOut ?? 0;
     if (
-      !clip ||
-      typeof clip !== "object" ||
-      !("id" in clip) ||
-      typeof clip.id !== "string" ||
-      !clip.id ||
-      !("path" in clip) ||
-      typeof clip.path !== "string" ||
-      !clip.path ||
-      !("name" in clip) ||
-      typeof clip.name !== "string" ||
-      !("duration" in clip) ||
-      typeof clip.duration !== "number" ||
-      !Number.isFinite(clip.duration) ||
-      clip.duration <= 0 ||
-      !("width" in clip) ||
-      typeof clip.width !== "number" ||
-      !Number.isFinite(clip.width) ||
-      clip.width <= 0 ||
-      !("height" in clip) ||
-      typeof clip.height !== "number" ||
-      !Number.isFinite(clip.height) ||
-      clip.height <= 0 ||
-      ("frameRate" in clip &&
-        (typeof clip.frameRate !== "number" ||
-          !Number.isFinite(clip.frameRate) ||
-          clip.frameRate < 1 ||
-          clip.frameRate > 240)) ||
-      !("hasAudio" in clip) ||
-      typeof clip.hasAudio !== "boolean" ||
-      !("inPoint" in clip) ||
-      typeof clip.inPoint !== "number" ||
-      !("outPoint" in clip) ||
-      typeof clip.outPoint !== "number" ||
-      !("crop" in clip) ||
-      !(clip.crop === null || (typeof clip.crop === "object" && clip.crop !== null)) ||
-      !("volume" in clip) ||
-      typeof clip.volume !== "number" ||
-      !Number.isFinite(clip.volume) ||
-      clip.volume < 0 ||
-      clip.volume > 1
+      typeof rawClip.id !== "string" ||
+      !rawClip.id ||
+      typeof rawClip.path !== "string" ||
+      !rawClip.path ||
+      typeof rawClip.name !== "string" ||
+      typeof rawClip.duration !== "number" ||
+      !Number.isFinite(rawClip.duration) ||
+      rawClip.duration <= 0 ||
+      typeof rawClip.width !== "number" ||
+      !Number.isFinite(rawClip.width) ||
+      rawClip.width <= 0 ||
+      typeof rawClip.height !== "number" ||
+      !Number.isFinite(rawClip.height) ||
+      rawClip.height <= 0 ||
+      (rawClip.frameRate !== undefined &&
+        (typeof rawClip.frameRate !== "number" ||
+          !Number.isFinite(rawClip.frameRate) ||
+          rawClip.frameRate < 1 ||
+          rawClip.frameRate > 240)) ||
+      typeof rawClip.hasAudio !== "boolean" ||
+      typeof sourceIn !== "number" ||
+      typeof sourceOut !== "number" ||
+      typeof speed !== "number" ||
+      typeof audioFadeIn !== "number" ||
+      typeof audioFadeOut !== "number" ||
+      !(rawClip.crop === null || (typeof rawClip.crop === "object" && rawClip.crop !== null)) ||
+      typeof rawClip.volume !== "number" ||
+      !Number.isFinite(rawClip.volume) ||
+      rawClip.volume < 0 ||
+      rawClip.volume > 1
     ) {
       throw new Error("В файле проекта есть некорректные данные клипа.");
     }
 
-    if (ids.has(clip.id)) throw new Error("В файле проекта повторяются клипы.");
-    ids.add(clip.id);
+    if (ids.has(rawClip.id)) throw new Error("В файле проекта повторяются клипы.");
+    ids.add(rawClip.id);
   }
 
   const timelineClips = clips.map((clip) => {
-    const validatedClip = clip as TimelineClip;
-    return { ...validatedClip, frameRate: validatedClip.frameRate ?? 30 };
+    const rawClip = clip as Record<string, unknown>;
+    return {
+      id: rawClip.id as string,
+      path: rawClip.path as string,
+      name: rawClip.name as string,
+      duration: rawClip.duration as number,
+      sourceIn: (document.version === 3 ? rawClip.sourceIn : rawClip.inPoint) as number,
+      sourceOut: (document.version === 3 ? rawClip.sourceOut : rawClip.outPoint) as number,
+      speed: (rawClip.speed ?? 1) as number,
+      width: rawClip.width as number,
+      height: rawClip.height as number,
+      frameRate: (rawClip.frameRate ?? 30) as number,
+      hasAudio: rawClip.hasAudio as boolean,
+      crop: rawClip.crop as TimelineClip["crop"],
+      volume: rawClip.volume as number,
+      audioFadeIn: (rawClip.audioFadeIn ?? 0) as number,
+      audioFadeOut: (rawClip.audioFadeOut ?? 0) as number,
+    };
   });
   const timelineError = timelineClips.length > 0 ? validateTimeline(timelineClips) : null;
   if (timelineError) throw new Error(timelineError);
@@ -163,9 +192,9 @@ export function parseProjectDocument(serialized: string): ProjectState {
     };
     const musicError = validateMusicTrack(validatedMusicTrack);
     if (musicError) throw new Error(musicError);
-    return { clips: timelineClips, musicTrack: validatedMusicTrack };
+    return { name: projectName, clips: timelineClips, musicTrack: validatedMusicTrack };
   }
-  return { clips: timelineClips, musicTrack: null };
+  return { name: projectName, clips: timelineClips, musicTrack: null };
 }
 
 export function parseProject(serialized: string): TimelineClip[] {

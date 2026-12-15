@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   clipLength,
   cropRectForAspect,
+  clipAudioVolume,
   estimateExportSizeBytes,
   formatFileSize,
   formatTime,
@@ -27,14 +28,17 @@ const clip: TimelineClip = {
   path: "C:\\media\\clip.mp4",
   name: "clip.mp4",
   duration: 12,
-  inPoint: 2,
-  outPoint: 8,
+  sourceIn: 2,
+  sourceOut: 8,
+  speed: 1,
   width: 1920,
   height: 1080,
   frameRate: 30,
   hasAudio: true,
   crop: null,
   volume: 1,
+  audioFadeIn: 0,
+  audioFadeOut: 0,
 };
 
 describe("timeline helpers", () => {
@@ -43,8 +47,36 @@ describe("timeline helpers", () => {
     expect(timelineDuration([clip, { ...clip, id: "clip-2" }])).toBe(12);
   });
 
+  it("maps timeline time through clip speed without changing source boundaries", () => {
+    const fastClip = { ...clip, speed: 2 };
+
+    expect(clipLength(fastClip)).toBe(3);
+    expect(locateTimelinePosition([fastClip], 1.5)?.sourceTime).toBe(5);
+    expect(fastClip.sourceIn).toBe(2);
+    expect(fastClip.sourceOut).toBe(8);
+  });
+
+  it("splits speed-adjusted clips and keeps audio fades on the outer edges", () => {
+    const fadedClip = { ...clip, speed: 2, audioFadeIn: 0.5, audioFadeOut: 0.75 };
+    const split = splitClipAt(fadedClip, 5, "clip-2");
+
+    expect(split?.map(clipLength)).toEqual([1.5, 1.5]);
+    expect(split?.[0]).toMatchObject({ sourceOut: 5, audioFadeIn: 0.5, audioFadeOut: 0 });
+    expect(split?.[1]).toMatchObject({ sourceIn: 5, audioFadeIn: 0, audioFadeOut: 0.75 });
+  });
+
+  it("applies clip audio fades in timeline seconds", () => {
+    const fadedClip = { ...clip, audioFadeIn: 2, audioFadeOut: 2, volume: 0.8 };
+
+    expect(clipAudioVolume(fadedClip, 0)).toBe(0);
+    expect(clipAudioVolume(fadedClip, 1)).toBeCloseTo(0.4);
+    expect(clipAudioVolume(fadedClip, 3)).toBeCloseTo(0.8);
+    expect(clipAudioVolume(fadedClip, 5)).toBeCloseTo(0.4);
+    expect(clipAudioVolume(fadedClip, 6)).toBe(0);
+  });
+
   it("rejects trim ranges outside the source", () => {
-    expect(validateTimeline([{ ...clip, outPoint: 13 }])).toContain("clip.mp4");
+    expect(validateTimeline([{ ...clip, sourceOut: 13 }])).toContain("clip.mp4");
   });
 
   it("creates centered crop rectangles for common aspect ratios", () => {
@@ -72,8 +104,8 @@ describe("timeline helpers", () => {
     const split = splitClipAt(clip, 5, "clip-2");
 
     expect(split).toEqual([
-      { ...clip, outPoint: 5 },
-      { ...clip, id: "clip-2", inPoint: 5 },
+      { ...clip, sourceOut: 5 },
+      { ...clip, id: "clip-2", sourceIn: 5 },
     ]);
   });
 
@@ -84,7 +116,7 @@ describe("timeline helpers", () => {
   });
 
   it("maps timeline positions to the correct source clip and clamps the ends", () => {
-    const secondClip = { ...clip, id: "clip-2", inPoint: 4, outPoint: 10 };
+    const secondClip = { ...clip, id: "clip-2", sourceIn: 4, sourceOut: 10 };
     expect(locateTimelinePosition([clip, secondClip], 6)).toEqual({
       clipIndex: 1,
       sourceTime: 4,
@@ -203,9 +235,10 @@ describe("timeline helpers", () => {
       fadeIn: 1,
       fadeOut: 2,
     };
-    const serialized = serializeProject([projectClip], musicTrack);
-    expect(JSON.parse(serialized).version).toBe(2);
+    const serialized = serializeProject([projectClip], musicTrack, "Первый монтаж");
+    expect(JSON.parse(serialized).version).toBe(3);
     expect(parseProjectDocument(serialized)).toEqual({
+      name: "Первый монтаж",
       clips: [projectClip],
       musicTrack,
     });
@@ -213,7 +246,11 @@ describe("timeline helpers", () => {
       parseProjectDocument(
         JSON.stringify({
           version: 1,
-          clips: [projectClip],
+          clips: [{
+            ...projectClip,
+            inPoint: projectClip.sourceIn,
+            outPoint: projectClip.sourceOut,
+          }],
           musicTrack: {
             path: musicTrack.path,
             name: musicTrack.name,
@@ -227,12 +264,28 @@ describe("timeline helpers", () => {
         }),
       ).musicTrack?.segments,
     ).toEqual([{ id: "music-segment-1", inPoint: 3, outPoint: 17 }]);
-    const legacyClip = { ...projectClip };
-    delete (legacyClip as Partial<TimelineClip>).frameRate;
-    expect(parseProject(JSON.stringify({ version: 1, clips: [legacyClip] }))[0].frameRate).toBe(
-      30,
-    );
-    expect(() => parseProject('{"version":3,"clips":[]}')).toThrow("не поддерживается");
+    const legacyClip: Record<string, unknown> = {
+      ...projectClip,
+      inPoint: projectClip.sourceIn,
+      outPoint: projectClip.sourceOut,
+    };
+    delete legacyClip.sourceIn;
+    delete legacyClip.sourceOut;
+    delete legacyClip.speed;
+    delete legacyClip.audioFadeIn;
+    delete legacyClip.audioFadeOut;
+    delete legacyClip.frameRate;
+    expect(
+      parseProjectDocument(JSON.stringify({ version: 1, clips: [legacyClip] })).clips[0],
+    ).toMatchObject({
+      sourceIn: projectClip.sourceIn,
+      sourceOut: projectClip.sourceOut,
+      speed: 1,
+      audioFadeIn: 0,
+      audioFadeOut: 0,
+      frameRate: 30,
+    });
+    expect(() => parseProject('{"version":3,"clips":[]}')).toThrow("название");
     expect(() => parseProject('{"version":1,"clips":[{}]}')).toThrow("некорректные данные");
     expect(validateTimeline([{ ...clip, volume: 1.1 }])).toContain("громкость");
   });
