@@ -1,6 +1,6 @@
 [package]
 name = "frame-editor"
-version = "1.0.0"
+version = "1.0.1"
 description = "Минималистичный видеоредактор для Windows"
 authors = ["you"]
 edition = "2021"
