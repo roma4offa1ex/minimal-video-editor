@@ -3252,6 +3252,16 @@ function App() {
                   +
                 </button>
               </label>
+              <button
+                type="button"
+                className="timeline-fit-button"
+                title="По размеру окна"
+                aria-label="По размеру окна"
+                disabled={totalDuration <= 0 || busy || projectBusy}
+                onClick={fitTimelineToView}
+              >
+                По окну
+              </button>
               <span className="timeline-length font-mono">{formatTime(totalDuration)} всего</span>
             </div>
           </div>
@@ -3381,7 +3391,7 @@ function App() {
             </span>
           </button>
         ) : (
-          <div className="timeline-scroll">
+          <div className="timeline-scroll" ref={timelineScrollRef}>
             <div className="timeline-content" style={{ width: `${timelineWidth}px` }}>
               <div
                 className="timeline-ruler font-mono"
@@ -3391,6 +3401,7 @@ function App() {
                 onPointerUp={endTimelineScrub}
                 onPointerCancel={endTimelineScrub}
               >
+                <div className="timeline-lane-label timeline-ruler-label" aria-hidden="true" />
                 {timelineSegments.map((segment) => {
                   const clip = clips[segment.index];
                   return (
@@ -3416,6 +3427,7 @@ function App() {
                   <span className="timeline-playhead-line" />
                 </div>
                 <div className="video-track-row">
+                  <div className="timeline-lane-label video-lane-label">Видео</div>
                   {timelineSegments.map((segment) => {
                     const index = segment.index;
                     const clip = clips[index];
@@ -3521,6 +3533,7 @@ function App() {
                   </button>
                 </div>
                 <div className="music-track-row">
+                  <div className="timeline-lane-label audio-lane-label">Аудио</div>
                   {musicTrack ? (
                     <div className="music-clip-segments">
                       {displayedMusicSegments.map(({ segment, duration, start }) => {
