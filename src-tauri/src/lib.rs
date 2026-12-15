@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
@@ -13,6 +15,16 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn media_command(program: impl AsRef<Path>) -> Command {
+    let mut command = Command::new(program.as_ref());
+    #[cfg(target_os = "windows")]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
 
 struct AppState {
     active_child: Mutex<Option<Child>>,
@@ -278,7 +290,7 @@ fn inspect_file(app: &AppHandle, path: &str) -> Result<MediaInfo, String> {
     }
 
     let ffprobe = resolve_tool(app, "ffprobe")?;
-    let output = Command::new(ffprobe)
+    let output = media_command(ffprobe)
         .args([
             "-v",
             "error",
@@ -360,7 +372,7 @@ fn inspect_audio_file(app: &AppHandle, path: &str) -> Result<AudioInfo, String> 
     }
 
     let ffprobe = resolve_tool(app, "ffprobe")?;
-    let output = Command::new(ffprobe)
+    let output = media_command(ffprobe)
         .args([
             "-v",
             "error",
@@ -448,7 +460,7 @@ fn generate_video_filmstrip(
     }
 
     let ffmpeg = resolve_tool(app, "ffmpeg")?;
-    let mut command = Command::new(ffmpeg);
+    let mut command = media_command(ffmpeg);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     for frame_index in 0..8 {
         let timestamp = start + duration * (frame_index as f64 + 0.5) / 8.0;
@@ -506,7 +518,7 @@ fn generate_audio_waveform(
 
     let ffmpeg = resolve_tool(app, "ffmpeg")?;
     let filter = "aformat=channel_layouts=mono,showwavespic=s=1200x36:colors=0x9ca3af:scale=sqrt,format=rgba,colorkey=0x000000:0.02:0[out]";
-    let output = Command::new(ffmpeg)
+    let output = media_command(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss"])
         .arg(format!("{start:.6}"))
         .arg("-i")
@@ -1037,7 +1049,7 @@ fn export_video_blocking(
         total_duration,
     )?;
     let temporary = temporary_output_path(&destination)?;
-    let mut command = Command::new(ffmpeg);
+    let mut command = media_command(ffmpeg);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
     for clip in &clips {
         command.arg("-i").arg(&clip.path);

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Frame",
-  "version": "0.1.0",
-  "identifier": "com.frame.minimalvideoeditor",
+  "productName": "frame",
+  "version": "1.0.0",
+  "identifier": "com.frame.videoeditor",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
