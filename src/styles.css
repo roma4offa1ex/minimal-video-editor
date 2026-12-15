@@ -1366,7 +1366,31 @@ p {
 }
 
 .timeline-heading {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   margin-bottom: 4px;
+}
+
+.timeline-heading-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.timeline-heading-title-tools {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.timeline-heading-title-tools h2 {
+  flex: 0 0 auto;
+  margin: 0;
+  padding-top: 5px;
 }
 
 .timeline-heading-actions {
@@ -1416,10 +1440,12 @@ p {
 
 .timeline-toolbar {
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   min-height: 28px;
-  margin-bottom: 4px;
 }
 
 .timeline-guidance {

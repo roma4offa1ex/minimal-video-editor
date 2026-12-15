@@ -2661,140 +2661,142 @@ function App() {
 
       <section className={`timeline-panel ${recoveryPending ? "recovery-blocked" : ""}`}>
         <div className="timeline-heading">
-          <div>
+          <div className="timeline-heading-meta">
             <span className="eyebrow">МОНТАЖ</span>
+            <div className="timeline-heading-actions">
+              <label className="timeline-zoom">
+                <span>Масштаб</span>
+                <button
+                  type="button"
+                  aria-label="Уменьшить масштаб таймлайна"
+                  disabled={timelineScale <= 10 || projectBusy}
+                  onClick={() => setTimelineScale((scale) => Math.max(10, scale - 10))}
+                >
+                  −
+                </button>
+                <input
+                  type="range"
+                  min="10"
+                  max="120"
+                  step="5"
+                  value={timelineScale}
+                  aria-label="Масштаб таймлайна"
+                  disabled={projectBusy}
+                  onChange={(event) => setTimelineScale(Number(event.currentTarget.value))}
+                />
+                <output className="font-mono">{Math.round((timelineScale / 50) * 100)}%</output>
+                <button
+                  type="button"
+                  aria-label="Увеличить масштаб таймлайна"
+                  disabled={timelineScale >= 120 || projectBusy}
+                  onClick={() => setTimelineScale((scale) => Math.min(120, scale + 10))}
+                >
+                  +
+                </button>
+              </label>
+              <span className="timeline-length font-mono">{formatTime(totalDuration)} всего</span>
+            </div>
+          </div>
+          <div className="timeline-heading-title-tools">
             <h2>Таймлайн</h2>
-          </div>
-          <div className="timeline-heading-actions">
-            <label className="timeline-zoom">
-              <span>Масштаб</span>
+            <div className="timeline-toolbar" aria-label="Инструменты монтажа">
               <button
-                type="button"
-                aria-label="Уменьшить масштаб таймлайна"
-                disabled={timelineScale <= 10 || projectBusy}
-                onClick={() => setTimelineScale((scale) => Math.max(10, scale - 10))}
+                className="timeline-tool-button history-tool"
+                title="Отменить последнее действие (Ctrl+Z)"
+                aria-label="Отменить последнее действие"
+                onClick={() => restoreHistory("undo")}
+                disabled={!historyAvailability.canUndo || busy || projectBusy}
               >
-                −
+                 <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                   <path d="M8 5 4 9l4 4M4 9h7a5 5 0 0 1 0 10H9" />
+                 </svg>
+                Отменить
               </button>
-              <input
-                type="range"
-                min="10"
-                max="120"
-                step="5"
-                value={timelineScale}
-                aria-label="Масштаб таймлайна"
-                disabled={projectBusy}
-                onChange={(event) => setTimelineScale(Number(event.currentTarget.value))}
-              />
-              <output className="font-mono">{Math.round((timelineScale / 50) * 100)}%</output>
               <button
-                type="button"
-                aria-label="Увеличить масштаб таймлайна"
-                disabled={timelineScale >= 120 || projectBusy}
-                onClick={() => setTimelineScale((scale) => Math.min(120, scale + 10))}
+                className="timeline-tool-button history-tool"
+                title="Повторить отменённое действие (Ctrl+Y или Ctrl+Shift+Z)"
+                aria-label="Повторить отменённое действие"
+                onClick={() => restoreHistory("redo")}
+                disabled={!historyAvailability.canRedo || busy || projectBusy}
               >
-                +
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m12 5 4 4-4 4m4-4H9a5 5 0 0 0 0 10h2" />
+                </svg>
+                Повторить
               </button>
-            </label>
-            <span className="timeline-length font-mono">{formatTime(totalDuration)} всего</span>
+              <span className="toolbar-divider" aria-hidden="true" />
+              <button
+                className={`timeline-tool-button ${cropMode ? "crop-tool-active" : ""}`}
+                title="Изменить видимую область выбранного кадра"
+                onClick={startCrop}
+                disabled={!activeClip || busy || projectBusy}
+              >
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M7 3H3v4m10-4h4v4m0 6v4h-4M3 13v4h4" />
+                </svg>
+                Кадрировать
+              </button>
+              <span className="toolbar-divider" aria-hidden="true" />
+              <button
+                className="timeline-tool-button split-tool"
+                title={`Разделить ${musicSelected ? "аудио" : "видео"} по текущему кадру (S)`}
+                onClick={splitAtPlayhead}
+                disabled={
+                  (musicSelected ? !musicTrack : !activeClip) || busy || projectBusy || cropMode
+                }
+              >
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <circle cx="5" cy="5" r="2" />
+                  <circle cx="5" cy="15" r="2" />
+                  <path d="m7 6.5 9 8.5M7 13.5 16 5" />
+                </svg>
+                Разделить {musicSelected ? "аудио" : "видео"}
+              </button>
+              <button
+                className="timeline-tool-button"
+                title="Оставить часть клипа справа от текущего кадра"
+                onClick={() => trimAtPlayhead("start")}
+                disabled={!activeClip || busy || projectBusy || cropMode}
+              >
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M4 3v14m12-7H6m5-5-5 5 5 5" />
+                </svg>
+                Удалить слева
+              </button>
+              <button
+                className="timeline-tool-button"
+                title="Оставить часть клипа слева от текущего кадра"
+                onClick={() => trimAtPlayhead("end")}
+                disabled={!activeClip || busy || projectBusy || cropMode}
+              >
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M16 3v14M4 10h10m-5-5 5 5-5 5" />
+                </svg>
+                Удалить справа
+              </button>
+              <button
+                className="timeline-tool-button delete-tool"
+                title={musicSelected ? "Удалить выбранный аудиофрагмент (Delete)" : "Удалить выбранный клип целиком (Delete)"}
+                onClick={() => {
+                  if (musicSelected) removeSelectedMusicSegment();
+                  else removeClip(previewIndex);
+                }}
+                disabled={
+                  (musicSelected ? !musicTrack : !activeClip) || busy || projectBusy || cropMode
+                }
+              >
+                <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m5 5 10 10M15 5 5 15" />
+                </svg>
+                {musicSelected ? "Удалить фрагмент" : "Удалить клип"}
+              </button>
+              <span className="timeline-guidance">
+                {activeClip
+                  ? "Перетяните край клипа для точной подрезки"
+                  : "Добавьте видео, чтобы начать монтаж"}
+              </span>
+            </div>
           </div>
-        </div>
-        <div className="timeline-toolbar" aria-label="Инструменты монтажа">
-          <button
-            className="timeline-tool-button history-tool"
-            title="Отменить последнее действие (Ctrl+Z)"
-            aria-label="Отменить последнее действие"
-            onClick={() => restoreHistory("undo")}
-            disabled={!historyAvailability.canUndo || busy || projectBusy}
-          >
-             <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-               <path d="M8 5 4 9l4 4M4 9h7a5 5 0 0 1 0 10H9" />
-             </svg>
-            Отменить
-          </button>
-          <button
-            className="timeline-tool-button history-tool"
-            title="Повторить отменённое действие (Ctrl+Y или Ctrl+Shift+Z)"
-            aria-label="Повторить отменённое действие"
-            onClick={() => restoreHistory("redo")}
-            disabled={!historyAvailability.canRedo || busy || projectBusy}
-          >
-            <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-              <path d="m12 5 4 4-4 4m4-4H9a5 5 0 0 0 0 10h2" />
-            </svg>
-            Повторить
-          </button>
-          <span className="toolbar-divider" aria-hidden="true" />
-          <button
-            className={`timeline-tool-button ${cropMode ? "crop-tool-active" : ""}`}
-            title="Изменить видимую область выбранного кадра"
-            onClick={startCrop}
-            disabled={!activeClip || busy || projectBusy}
-          >
-            <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M7 3H3v4m10-4h4v4m0 6v4h-4M3 13v4h4" />
-            </svg>
-            Кадрировать
-          </button>
-          <span className="toolbar-divider" aria-hidden="true" />
-          <button
-            className="timeline-tool-button split-tool"
-            title={`Разделить ${musicSelected ? "аудио" : "видео"} по текущему кадру (S)`}
-            onClick={splitAtPlayhead}
-            disabled={
-              (musicSelected ? !musicTrack : !activeClip) || busy || projectBusy || cropMode
-            }
-          >
-            <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-              <circle cx="5" cy="5" r="2" />
-              <circle cx="5" cy="15" r="2" />
-              <path d="m7 6.5 9 8.5M7 13.5 16 5" />
-            </svg>
-            Разделить {musicSelected ? "аудио" : "видео"}
-          </button>
-          <button
-            className="timeline-tool-button"
-            title="Оставить часть клипа справа от текущего кадра"
-            onClick={() => trimAtPlayhead("start")}
-            disabled={!activeClip || busy || projectBusy || cropMode}
-          >
-            <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M4 3v14m12-7H6m5-5-5 5 5 5" />
-            </svg>
-            Удалить слева
-          </button>
-          <button
-            className="timeline-tool-button"
-            title="Оставить часть клипа слева от текущего кадра"
-            onClick={() => trimAtPlayhead("end")}
-            disabled={!activeClip || busy || projectBusy || cropMode}
-          >
-            <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M16 3v14M4 10h10m-5-5 5 5-5 5" />
-            </svg>
-            Удалить справа
-          </button>
-          <button
-            className="timeline-tool-button delete-tool"
-            title={musicSelected ? "Удалить выбранный аудиофрагмент (Delete)" : "Удалить выбранный клип целиком (Delete)"}
-            onClick={() => {
-              if (musicSelected) removeSelectedMusicSegment();
-              else removeClip(previewIndex);
-            }}
-            disabled={
-              (musicSelected ? !musicTrack : !activeClip) || busy || projectBusy || cropMode
-            }
-          >
-            <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-              <path d="m5 5 10 10M15 5 5 15" />
-            </svg>
-            {musicSelected ? "Удалить фрагмент" : "Удалить клип"}
-          </button>
-          <span className="timeline-guidance">
-            {activeClip
-              ? "Перетяните край клипа для точной подрезки"
-              : "Добавьте видео, чтобы начать монтаж"}
-          </span>
         </div>
         {clips.length === 0 ? (
           <button
